@@ -1,12 +1,19 @@
 # RaspSMS Agent (`rasp-sms-agent`)
 
 [![CI](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
+[![Release](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/release.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/release.yml)
 [![CodeQL](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/codeql.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/codeql.yml)
 [![Security](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml)
-[![Release](https://img.shields.io/github/v/release/antonatosn/rasp-sms-agent?sort=semver)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/antonatosn/rasp-sms-agent)](https://github.com/antonatosn/rasp-sms-agent/blob/main/go.mod)
-[![Coverage](https://img.shields.io/badge/coverage-%3E80%25%20enforced-brightgreen)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-agent/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-agent)
+[![Go Report Card](https://goreportcard.com/badge/github.com/antonatosn/rasp-sms-agent)](https://goreportcard.com/report/github.com/antonatosn/rasp-sms-agent)
+[![Coverage](https://img.shields.io/badge/coverage-%3E80%25%20enforced-brightgreen)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
+
+[![Latest Release](https://img.shields.io/github/v/release/antonatosn/rasp-sms-agent?sort=semver&logo=github)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/antonatosn/rasp-sms-agent/total?logo=github)](https://github.com/antonatosn/rasp-sms-agent/releases)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/antonatosn/rasp-sms-agent?logo=go)](https://github.com/antonatosn/rasp-sms-agent/blob/main/go.mod)
+[![Stars](https://img.shields.io/github/stars/antonatosn/rasp-sms-agent?logo=github)](https://github.com/antonatosn/rasp-sms-agent/stargazers)
+[![Issues](https://img.shields.io/github/issues/antonatosn/rasp-sms-agent?logo=github)](https://github.com/antonatosn/rasp-sms-agent/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/antonatosn/rasp-sms-agent?logo=github)](https://github.com/antonatosn/rasp-sms-agent/commits/main)
 [![License: MIT](https://img.shields.io/github/license/antonatosn/rasp-sms-agent)](LICENSE)
 
 A lightweight, single-binary Go daemon that connects USB GSM/LTE modems on a Linux host (such as a Raspberry Pi or mini PC) to a central **[RaspSMS](https://github.com/antonatosn/rasp-sms-backend)** server.
