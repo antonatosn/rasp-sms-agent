@@ -1,6 +1,9 @@
+// Package serial abstracts physical RS-232/USB serial ports with Linux
+// advisory locking and provides an in-memory SIM800 mock for testing.
 package serial
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -27,15 +30,16 @@ type lockedPort struct {
 	lock io.Closer
 }
 
-func (l *lockedPort) Read(p []byte) (int, error)          { return l.port.Read(p) }
-func (l *lockedPort) Write(p []byte) (int, error)         { return l.port.Write(p) }
+func (l *lockedPort) Read(p []byte) (int, error)           { return l.port.Read(p) }
+func (l *lockedPort) Write(p []byte) (int, error)          { return l.port.Write(p) }
 func (l *lockedPort) SetReadTimeout(t time.Duration) error { return l.port.SetReadTimeout(t) }
+
 func (l *lockedPort) Close() error {
-	err1 := l.port.Close()
+	err := l.port.Close()
 	if l.lock != nil {
-		_ = l.lock.Close()
+		err = errors.Join(err, l.lock.Close())
 	}
-	return err1
+	return err
 }
 
 // Open opens path at baud rate (8N1) with a short read timeout for clean cancellation.

@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,13 +21,13 @@ type MockStoredSMS struct {
 
 // MockModemPort simulates a SIM800C AT/PDU modem over an in-memory serial port.
 type MockModemPort struct {
-	mu           sync.Mutex
-	rxBuf        bytes.Buffer
-	rxNotify     chan struct{}
-	txAcc        strings.Builder
-	awaitingPDU  bool
-	closed       bool
-	readTimeout  time.Duration
+	mu          sync.Mutex
+	rxBuf       bytes.Buffer
+	rxNotify    chan struct{}
+	txAcc       strings.Builder
+	awaitingPDU bool
+	closed      bool
+	readTimeout time.Duration
 
 	IMSI         string
 	IMEI         string
@@ -37,7 +38,7 @@ type MockModemPort struct {
 	CREGStat     int
 	NetName      string
 	NetCode      string
-	SimSize      int
+	SIMSize      int
 	NextTPMR     int
 	USSDReply    string
 	StoredSMS    map[int]MockStoredSMS
@@ -62,7 +63,7 @@ func NewMockModemPort(imsi, imei string) *MockModemPort {
 		CREGStat:    1,
 		NetName:     "Cosmote",
 		NetCode:     "20201",
-		SimSize:     30,
+		SIMSize:     30,
 		NextTPMR:    10,
 		USSDReply:   `+CUSD: 0,"Your number is +306900000001",15`,
 		StoredSMS:   make(map[int]MockStoredSMS),
@@ -98,9 +99,7 @@ func (m *MockModemPort) AddStoredSMS(slot int, pduHex string, emitCMTI bool) {
 func (m *MockModemPort) SnapshotDeletedSlots() []int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]int, len(m.DeletedSlots))
-	copy(out, m.DeletedSlots)
-	return out
+	return slices.Clone(m.DeletedSlots)
 }
 
 // SnapshotStoredCount returns how many SMS slots remain stored on the mock SIM.
@@ -114,9 +113,7 @@ func (m *MockModemPort) SnapshotStoredCount() int {
 func (m *MockModemPort) SnapshotSentPDUs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]string, len(m.SentPDUs))
-	copy(out, m.SentPDUs)
-	return out
+	return slices.Clone(m.SentPDUs)
 }
 
 // SnapshotHangupCount returns how many ATH hangups occurred.
@@ -279,18 +276,13 @@ func (m *MockModemPort) handleATLocked(cmd string) {
 	case up == "AT+CPMS?":
 		used := len(m.StoredSMS)
 		m.enqueueLocked(fmt.Sprintf("\r\n+CPMS: \"SM\",%d,%d,\"SM\",%d,%d,\"SM\",%d,%d\r\n\r\nOK\r\n",
-			used, m.SimSize, used, m.SimSize, used, m.SimSize))
+			used, m.SIMSize, used, m.SIMSize, used, m.SIMSize))
 
 	case up == "AT+CMGL=4":
-		slots := make([]int, 0, len(m.StoredSMS))
-		for k := range m.StoredSMS {
-			slots = append(slots, k)
-		}
-		sort.Ints(slots)
 		var out strings.Builder
-		for _, sl := range slots {
+		for _, sl := range slices.Sorted(maps.Keys(m.StoredSMS)) {
 			sms := m.StoredSMS[sl]
-			out.WriteString(fmt.Sprintf("\r\n+CMGL: %d,%d,,%d\r\n%s\r\n", sl, sms.Stat, len(sms.PDUHex)/2-1, sms.PDUHex))
+			fmt.Fprintf(&out, "\r\n+CMGL: %d,%d,,%d\r\n%s\r\n", sl, sms.Stat, len(sms.PDUHex)/2-1, sms.PDUHex)
 		}
 		out.WriteString("\r\nOK\r\n")
 		m.enqueueLocked(out.String())
@@ -303,7 +295,7 @@ func (m *MockModemPort) handleATLocked(cmd string) {
 		for sl := range m.StoredSMS {
 			m.DeletedSlots = append(m.DeletedSlots, sl)
 		}
-		m.StoredSMS = make(map[int]MockStoredSMS)
+		clear(m.StoredSMS)
 		m.enqueueLocked("\r\nOK\r\n")
 
 	case strings.HasPrefix(up, "AT+CMGD="):

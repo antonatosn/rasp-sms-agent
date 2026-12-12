@@ -22,7 +22,7 @@ func DecodeUCS2(data []byte) string {
 		return ""
 	}
 	units := make([]uint16, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		units[i] = binary.BigEndian.Uint16(data[i*2:])
 	}
 	return string(utf16.Decode(units))

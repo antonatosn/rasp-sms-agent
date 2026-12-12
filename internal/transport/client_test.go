@@ -2,7 +2,8 @@ package transport
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +21,7 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 
 	var mu sync.Mutex
 	var gotHello, gotInventory bool
-	var cmdResultCh = make(chan CommandResult, 4)
+	cmdResultCh := make(chan CommandResult, 4)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -29,7 +30,7 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(RegisterResponse{
+			_ = json.MarshalWrite(w, RegisterResponse{
 				OK:      true,
 				AgentID: "rpi-test-01",
 				APIKey:  "agt_persisted_key",
@@ -44,8 +45,13 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
-			_ = conn.WriteJSON(map[string]any{"type": "hello_ack", "ok": true, "agent_id": "rpi-test-01"})
+			defer func() { _ = conn.Close() }()
+			writeFrame := func(v any) {
+				if raw, err := json.Marshal(v); err == nil {
+					_ = conn.WriteMessage(websocket.TextMessage, raw)
+				}
+			}
+			writeFrame(map[string]any{"type": "hello_ack", "ok": true, "agent_id": "rpi-test-01"})
 
 			for {
 				_, raw, err := conn.ReadMessage()
@@ -65,8 +71,8 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 					mu.Lock()
 					gotInventory = true
 					mu.Unlock()
-					// Dispatch a test AT command over WS
-					_ = conn.WriteJSON(ServerCommand{
+					// Dispatch a test AT command over WS.
+					writeFrame(ServerCommand{
 						Type:     "at",
 						CmdID:    "cmd-ws-1",
 						ModemKey: "202010000000001",
@@ -74,7 +80,7 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 					})
 				case "sms_received":
 					evID, _ := env["event_id"].(string)
-					_ = conn.WriteJSON(EventAck{Type: "event_ack", EventID: evID, OK: true, InboxID: 42})
+					writeFrame(EventAck{Type: "event_ack", EventID: evID, OK: true, InboxID: 42})
 				case "cmd_result":
 					var cr CommandResult
 					_ = json.Unmarshal(raw, &cr)
@@ -110,15 +116,21 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 		t.Fatalf("NewClient failed: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
 
 	creds, err := client.EnsureRegistered(ctx)
 	if err != nil || creds.AgentID != "rpi-test-01" || creds.APIKey != "agt_persisted_key" {
 		t.Fatalf("EnsureRegistered failed: creds=%+v err=%v", creds, err)
 	}
 
-	go client.Run(ctx)
+	var runWG sync.WaitGroup
+	runWG.Go(func() {
+		client.Run(ctx)
+	})
+	defer func() {
+		cancel()
+		runWG.Wait()
+	}()
 
 	select {
 	case res := <-cmdResultCh:
@@ -129,10 +141,10 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 		t.Fatal("timed out waiting for cmd_result over WebSocket")
 	}
 
-	// Verify SendEventWaitACK correlates event_ack over WebSocket
+	// Verify SendEventWaitACK correlates event_ack over WebSocket.
 	ackCtx, ackCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer ackCancel()
-	ack, err := client.SendEventWaitACK(ackCtx, "evt_test_1", SmsReceivedEvent{
+	ack, err := client.SendEventWaitACK(ackCtx, "evt_test_1", SMSReceivedEvent{
 		Type:     "sms_received",
 		EventID:  "evt_test_1",
 		ModemKey: "202010000000001",
@@ -152,7 +164,7 @@ func TestRegistrationAndWebSocketSession(t *testing.T) {
 }
 
 func TestHTTPFallbackHeartbeatAndEventAck(t *testing.T) {
-	var gotCmdResult = make(chan CommandResult, 2)
+	gotCmdResult := make(chan CommandResult, 2)
 	sentOnce := false
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -163,17 +175,17 @@ func TestHTTPFallbackHeartbeatAndEventAck(t *testing.T) {
 				sentOnce = true
 				cmds = []ServerCommand{{Type: "scan", CmdID: "http-scan-1"}}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "commands": cmds})
+			_ = json.MarshalWrite(w, HeartbeatResponse{OK: true, Commands: cmds})
 		case "/api/agents/events":
 			var env map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&env)
+			_ = json.UnmarshalRead(r.Body, &env)
 			if env["type"] == "cmd_result" {
 				raw, _ := json.Marshal(env)
 				var cr CommandResult
 				_ = json.Unmarshal(raw, &cr)
 				gotCmdResult <- cr
 			}
-			_ = json.NewEncoder(w).Encode(EventAck{Type: "event_ack", EventID: "evt_http_1", OK: true, InboxID: 99})
+			_ = json.MarshalWrite(w, EventAck{Type: "event_ack", EventID: "evt_http_1", OK: true, InboxID: 99})
 		default:
 			http.Error(w, "ws disabled", http.StatusForbidden)
 		}
@@ -200,14 +212,20 @@ func TestHTTPFallbackHeartbeatAndEventAck(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
+
+	// Disconnected SendEventWaitACK returns ErrNotConnected.
+	if _, err := client.SendEventWaitACK(ctx, "evt_offline", SMSReceivedEvent{Type: "sms_received"}); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("expected ErrNotConnected, got %v", err)
+	}
 
 	client.connMu.Lock()
 	client.useHTTP = true
 	client.connMu.Unlock()
 
-	client.doHTTPHeartbeat(ctx)
+	var wg sync.WaitGroup
+	client.doHTTPHeartbeat(ctx, &wg)
 	select {
 	case cr := <-gotCmdResult:
 		if !cr.OK || cr.CmdID != "http-scan-1" {
@@ -216,13 +234,65 @@ func TestHTTPFallbackHeartbeatAndEventAck(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for HTTP fallback cmd_result")
 	}
+	wg.Wait()
 
-	ack, err := client.SendEventWaitACK(ctx, "evt_http_1", SmsReceivedEvent{
+	ack, err := client.SendEventWaitACK(ctx, "evt_http_1", SMSReceivedEvent{
 		Type:    "sms_received",
 		EventID: "evt_http_1",
 		Text:    "via http",
 	})
 	if err != nil || !ack.OK || ack.InboxID != 99 {
 		t.Fatalf("HTTP SendEventWaitACK failed: ack=%+v err=%v", ack, err)
+	}
+}
+
+func TestProtocolJSONWireCompatibility(t *testing.T) {
+	// Verify embedded HostInfo flattens into top-level JSON fields, Go 1.27
+	// embedded struct literals work cleanly, and nil slices marshal as [].
+	ev := HelloEvent{
+		Type:         "hello",
+		Hostname:     "pi-edge-01",
+		OS:           "linux",
+		Arch:         "arm64",
+		AgentVersion: "1.1.0",
+		UptimeSec:    120,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("json.Marshal(HelloEvent) failed: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if obj["type"] != "hello" || obj["hostname"] != "pi-edge-01" || obj["agent_version"] != "1.1.0" {
+		t.Fatalf("unexpected flattened HelloEvent JSON: %s", raw)
+	}
+	if _, ok := obj["label"]; ok {
+		t.Fatalf("expected empty label to be omitted via omitzero: %s", raw)
+	}
+
+	// Verify nil Modems slice encodes as [] in encoding/json/v2.
+	invRaw, err := json.Marshal(InventoryEvent{Type: "inventory", Modems: nil})
+	if err != nil {
+		t.Fatalf("json.Marshal(InventoryEvent) failed: %v", err)
+	}
+	if !strings.Contains(string(invRaw), `"modems":[]`) {
+		t.Fatalf("expected nil Modems to marshal as [], got %s", invRaw)
+	}
+
+	// Verify SIM wire field names match rasp-sms-backend schema.
+	snapRaw, err := json.Marshal(ModemSnapshot{
+		ModemKey: "202010000000001",
+		SIMUsed:  2,
+		SIMSize:  30,
+		Ready:    true,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(ModemSnapshot) failed: %v", err)
+	}
+	s := string(snapRaw)
+	if !strings.Contains(s, `"sim_used":2`) || !strings.Contains(s, `"sim_size":30`) {
+		t.Fatalf("unexpected ModemSnapshot wire JSON: %s", s)
 	}
 }

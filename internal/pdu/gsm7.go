@@ -1,3 +1,7 @@
+// Package pdu implements 3GPP TS 23.038 and TS 23.040 SMS PDU encoding and
+// decoding, including GSM-7 (with 0x1B extension table and UDH fill-bit
+// alignment), UCS-2 (UTF-16BE), concatenated UDH headers, SMS-SUBMIT,
+// SMS-DELIVER, and SMS-STATUS-REPORT (+CDS).
 package pdu
 
 // 3GPP TS 23.038 GSM 7-bit default alphabet (basic table 0x00..0x7F).
@@ -27,22 +31,27 @@ var gsm7ExtDecode = map[byte]rune{
 }
 
 var (
-	gsm7BasicEncode map[rune]byte
-	gsm7ExtEncode   map[rune]byte
+	gsm7BasicEncode = buildGSM7BasicEncode()
+	gsm7ExtEncode   = buildGSM7ExtEncode()
 )
 
-func init() {
-	gsm7BasicEncode = make(map[rune]byte, 128)
+func buildGSM7BasicEncode() map[rune]byte {
+	m := make(map[rune]byte, len(gsm7BasicTable))
 	for i, r := range gsm7BasicTable {
 		if i == 0x1B {
 			continue
 		}
-		gsm7BasicEncode[r] = byte(i)
+		m[r] = byte(i)
 	}
-	gsm7ExtEncode = make(map[rune]byte, len(gsm7ExtDecode))
+	return m
+}
+
+func buildGSM7ExtEncode() map[rune]byte {
+	m := make(map[rune]byte, len(gsm7ExtDecode))
 	for code, r := range gsm7ExtDecode {
-		gsm7ExtEncode[r] = code
+		m[r] = code
 	}
+	return m
 }
 
 // IsGSM7 returns true if every rune in text fits in the GSM 03.38 default or extension alphabet.
@@ -151,7 +160,7 @@ func UnpackGSM7(packed []byte, septetCount int, skipBits int) []byte {
 	bitPos := skipBits
 	maxBits := len(packed) * 8
 
-	for i := 0; i < septetCount; i++ {
+	for range septetCount {
 		if bitPos+7 > maxBits {
 			break
 		}

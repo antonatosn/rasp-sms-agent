@@ -3,12 +3,14 @@ package modem
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/antonatosn/rasp-sms-agent/internal/discovery"
@@ -33,11 +35,11 @@ func (f *fakeOpener) Open(path string, _ int) (serial.Port, error) {
 }
 
 type fakeSink struct {
-	mu       sync.Mutex
-	ackOK    atomic.Bool
-	acked    []any
-	async    []any
-	eventCh  chan any
+	mu      sync.Mutex
+	ackOK   atomic.Bool
+	acked   []any
+	async   []any
+	eventCh chan any
 }
 
 func newFakeSink(ackOK bool) *fakeSink {
@@ -113,11 +115,9 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 	mockPort := serial.NewMockModemPort("202010000000001", "861234567890123")
 	opener := &fakeOpener{ports: map[string]*serial.MockModemPort{"/dev/ttyUSB0": mockPort}}
 
-	// Start with ACK=false (cloud unreachable) to prove SMS is NOT deleted from SIM!
+	// Start with ACK=false (cloud unreachable) to prove SMS is NOT deleted from SIM.
 	sink := newFakeSink(false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	w, err := ProbeAndStart(ctx, WorkerOptions{
 		PortInfo:          discovery.PortInfo{Path: "/dev/ttyUSB0", TTYName: "ttyUSB0", USBVID: "1a86", USBPID: "7523"},
@@ -136,8 +136,11 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 	if snap.ModemKey != "202010000000001" || snap.IMEI != "861234567890123" || snap.NetName != "Cosmote" || !snap.Ready {
 		t.Fatalf("unexpected initial snapshot: %+v", snap)
 	}
+	if snap.CSQRSSI == nil || *snap.CSQRSSI != 22 || snap.SignalDBm == nil || *snap.SignalDBm != -69 {
+		t.Fatalf("unexpected signal pointers in snapshot: %+v", snap)
+	}
 
-	// Add 1 SMS on SIM; poll while cloud ACK is false -> slot MUST remain on SIM!
+	// Add 1 SMS on SIM; poll while cloud ACK is false -> slot MUST remain on SIM.
 	pdu1 := makeDeliverHex("0C91039621436587", "Important OTP 9999", nil)
 	mockPort.AddStoredSMS(1, pdu1, false)
 
@@ -153,7 +156,7 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 			mockPort.SnapshotStoredCount(), mockPort.SnapshotDeletedSlots())
 	}
 
-	// Now cloud comes back online (ACK=true) -> next poll delivers & deletes slot 1!
+	// Now cloud comes back online (ACK=true) -> next poll delivers & deletes slot 1.
 	sink.ackOK.Store(true)
 	found, err = w.PollSMS(ctx)
 	if err != nil || found != 1 {
@@ -163,35 +166,35 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 		t.Fatalf("expected SIM slot deleted after ACK, still stored=%d", mockPort.SnapshotStoredCount())
 	}
 
-	// Test multipart SMS reassembly across slots 2 & 3
+	// Test multipart SMS reassembly across slots 2 & 3.
 	mp1 := makeDeliverHex("0C91039621436587", "Hello part one ", &pdu.ConcatUDH{Ref: 7, Total: 2, Part: 1})
 	mp2 := makeDeliverHex("0C91039621436587", "and part two!", &pdu.ConcatUDH{Ref: 7, Total: 2, Part: 2})
 	mockPort.AddStoredSMS(2, mp1, false)
-	// Poll with only 1 of 2 parts -> must wait (not deliver prematurely)
+	// Poll with only 1 of 2 parts -> must wait (not deliver prematurely).
 	found, _ = w.PollSMS(ctx)
 	if found != 0 || mockPort.SnapshotStoredCount() != 1 {
 		t.Fatalf("expected multipart wait on 1/2 parts, got found=%d stored=%d", found, mockPort.SnapshotStoredCount())
 	}
-	// Part 2 arrives -> assembled and both slots deleted after ACK
+	// Part 2 arrives -> assembled and both slots deleted after ACK.
 	mockPort.AddStoredSMS(3, mp2, false)
 	found, err = w.PollSMS(ctx)
 	if err != nil || found != 1 || mockPort.SnapshotStoredCount() != 0 {
 		t.Fatalf("expected assembled multipart delivery, found=%d err=%v stored=%d", found, err, mockPort.SnapshotStoredCount())
 	}
 	sink.mu.Lock()
-	lastMsg, ok := sink.acked[len(sink.acked)-1].(transport.SmsReceivedEvent)
+	lastMsg, ok := sink.acked[len(sink.acked)-1].(transport.SMSReceivedEvent)
 	sink.mu.Unlock()
 	if !ok || lastMsg.Text != "Hello part one and part two!" || lastMsg.PartsCount != 2 {
 		t.Fatalf("unexpected assembled multipart event: %+v", lastMsg)
 	}
 
-	// Test SendSMS (single & multipart)
+	// Test SendSMS (single & multipart).
 	tpmrs, _, parts, err := w.SendSMS(ctx, "+306912345678", "Test outbound SMS", false, true)
 	if err != nil || parts != 1 || len(tpmrs) != 1 || tpmrs[0] != 10 {
 		t.Fatalf("SendSMS failed: tpmrs=%v parts=%d err=%v", tpmrs, parts, err)
 	}
 
-	// Test USSD & Raw AT & FlushSIM & Reinit
+	// Test USSD & Raw AT & FlushSIM & Reinit.
 	ussdReply, err := w.SendUSSD(ctx, "*133#", 3*time.Second)
 	if err != nil || !strings.Contains(ussdReply, "+306900000001") {
 		t.Fatalf("SendUSSD unexpected: reply=%q err=%v", ussdReply, err)
@@ -208,14 +211,14 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 		t.Fatalf("Reinit failed: msg=%q err=%v", msg, err)
 	}
 
-	// Start worker loop to test unsolicited +CDS and +CLIP auto-hangup
+	// Start worker loop to test unsolicited +CDS and +CLIP auto-hangup.
 	w.Start(ctx)
 	defer w.Stop()
 
-	// Inject live +CDS delivery report
+	// Inject live +CDS delivery report.
 	cdsHex := "00060A0C91039621436587622121110000806221211100508000"
 	mockPort.InjectURC("\r\n+CDS: 25\r\n" + cdsHex + "\r\n")
-	// Inject incoming call +CLIP -> should emit call_ring & send ATH
+	// Inject incoming call +CLIP -> should emit call_ring & send ATH.
 	mockPort.InjectURC("\r\nRING\r\n+CLIP: \"+306987654321\",145\r\n")
 
 	deadline := time.After(2 * time.Second)
@@ -238,11 +241,70 @@ func TestWorkerAckGatedSimDurabilityAndCommands(t *testing.T) {
 		}
 	}
 
-	// Wait briefly for ATH hangup
+	// Wait briefly for ATH hangup.
 	time.Sleep(100 * time.Millisecond)
 	if mockPort.SnapshotHangupCount() < 1 {
 		t.Fatal("expected ATH hangup after incoming +CLIP")
 	}
+}
+
+func TestWorkerStopBeforeStartAndMultipartTimeoutSynctest(t *testing.T) {
+	// Using Go's testing/synctest bubble, a 15-second multipart timeout and a
+	// 30-second cancelled sleep execute deterministically in virtual time (<1ms real)
+	// while also asserting zero goroutine leaks on teardown.
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+
+		// Verify context-aware sleep cancels cleanly in virtual time.
+		cancelCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		defer cancel()
+		if err := sleepContext(cancelCtx, 30*time.Second); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("sleepContext err = %v, want DeadlineExceeded", err)
+		}
+
+		mockPort := serial.NewMockModemPort("202010000000077", "861234567890777")
+		opener := &fakeOpener{ports: map[string]*serial.MockModemPort{"/dev/ttyUSB7": mockPort}}
+		sink := newFakeSink(true)
+
+		w, err := ProbeAndStart(ctx, WorkerOptions{
+			PortInfo:         discovery.PortInfo{Path: "/dev/ttyUSB7", TTYName: "ttyUSB7"},
+			Opener:           opener,
+			Sink:             sink,
+			PreferredBaud:    115200,
+			MultipartTimeout: 15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("ProbeAndStart failed: %v", err)
+		}
+		// Ensure Stop() is idempotent and safe even if Start() was never called.
+		defer func() {
+			w.Stop()
+			w.Stop()
+		}()
+
+		part1 := makeDeliverHex("0C91039621436587", "Partial segment 1", &pdu.ConcatUDH{Ref: 42, Total: 2, Part: 1})
+		mockPort.AddStoredSMS(1, part1, false)
+
+		found, err := w.PollSMS(ctx)
+		if err != nil || found != 0 {
+			t.Fatalf("expected initial wait for part 2, got found=%d err=%v", found, err)
+		}
+
+		// Advance virtual clock by 10s (still under 15s timeout).
+		time.Sleep(10 * time.Second)
+		found, err = w.PollSMS(ctx)
+		if err != nil || found != 0 {
+			t.Fatalf("expected wait at t=10s, got found=%d err=%v", found, err)
+		}
+
+		// Advance virtual clock past the 15s MultipartTimeout -> delivers partial SMS & deletes slot.
+		time.Sleep(6 * time.Second)
+		found, err = w.PollSMS(ctx)
+		if err != nil || found != 1 || mockPort.SnapshotStoredCount() != 0 {
+			t.Fatalf("expected partial delivery at t=16s, got found=%d err=%v stored=%d",
+				found, err, mockPort.SnapshotStoredCount())
+		}
+	})
 }
 
 func TestManagerHotplugAndMultiInterfaceDedup(t *testing.T) {
@@ -269,8 +331,7 @@ func TestManagerHotplugAndMultiInterfaceDedup(t *testing.T) {
 		TelemetryInterval: 5 * time.Second,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	defer mgr.StopAll()
 
 	snaps := mgr.ScanOnce(ctx)
@@ -278,7 +339,7 @@ func TestManagerHotplugAndMultiInterfaceDedup(t *testing.T) {
 		t.Fatalf("expected multi-interface dedup to 1 modem, got %+v", snaps)
 	}
 
-	// Command routing through Manager
+	// Command routing through Manager.
 	res := mgr.HandleCommand(ctx, transport.ServerCommand{
 		Type:                  "send_sms",
 		CmdID:                 "cmd-1",
@@ -291,7 +352,7 @@ func TestManagerHotplugAndMultiInterfaceDedup(t *testing.T) {
 		t.Fatalf("HandleCommand send_sms failed: %+v", res)
 	}
 
-	// Unplug p0 -> ScanOnce should cleanly detach modem
+	// Unplug p0 -> ScanOnce should cleanly detach modem.
 	_ = os.Remove(p0)
 	_ = os.Remove(p1)
 	snaps = mgr.ScanOnce(ctx)

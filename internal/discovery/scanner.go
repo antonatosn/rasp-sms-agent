@@ -1,9 +1,11 @@
+// Package discovery scans OS serial device nodes and Linux sysfs USB metadata
+// natively without udev rules or static device symlinks.
 package discovery
 
 import (
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +17,7 @@ type PortInfo struct {
 	USBPID     string
 	USBProduct string
 	USBPath    string
-	USBParent  string // Canonical parent USB device dir (used to identify multi-interface LTE modems)
+	USBParent  string // Canonical parent USB device dir (identifies multi-interface LTE modems)
 }
 
 // Scanner discovers candidate serial ports natively without udev rules or symlinks.
@@ -30,7 +32,7 @@ func NewScanner(globs []string) *Scanner {
 		globs = []string{"/dev/ttyUSB*", "/dev/ttyACM*"}
 	}
 	return &Scanner{
-		Globs:     globs,
+		Globs:     slices.Clone(globs),
 		SysTTYDir: "/sys/class/tty",
 	}
 }
@@ -57,14 +59,13 @@ func (s *Scanner) Scan() []PortInfo {
 			paths = append(paths, m)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 
 	out := make([]PortInfo, 0, len(paths))
 	for _, p := range paths {
-		ttyName := filepath.Base(p)
 		info := PortInfo{
 			Path:    p,
-			TTYName: ttyName,
+			TTYName: filepath.Base(p),
 		}
 		s.enrichSysfs(&info)
 		out = append(out, info)
@@ -84,17 +85,21 @@ func (s *Scanner) enrichSysfs(info *PortInfo) {
 	info.USBPath = realPath
 
 	cur := realPath
-	for i := 0; i < 6; i++ {
-		vidBytes, errV := os.ReadFile(filepath.Join(cur, "idVendor"))
-		pidBytes, errP := os.ReadFile(filepath.Join(cur, "idProduct"))
-		if errV == nil && errP == nil {
-			info.USBVID = strings.TrimSpace(string(vidBytes))
-			info.USBPID = strings.TrimSpace(string(pidBytes))
-			info.USBParent = cur
-			if prodBytes, errProd := os.ReadFile(filepath.Join(cur, "product")); errProd == nil {
-				info.USBProduct = strings.TrimSpace(string(prodBytes))
+	for range 6 {
+		if root, err := os.OpenRoot(cur); err == nil {
+			vidBytes, errV := root.ReadFile("idVendor")
+			pidBytes, errP := root.ReadFile("idProduct")
+			if errV == nil && errP == nil {
+				info.USBVID = strings.TrimSpace(string(vidBytes))
+				info.USBPID = strings.TrimSpace(string(pidBytes))
+				info.USBParent = cur
+				if prodBytes, errProd := root.ReadFile("product"); errProd == nil {
+					info.USBProduct = strings.TrimSpace(string(prodBytes))
+				}
+				_ = root.Close()
+				return
 			}
-			return
+			_ = root.Close()
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

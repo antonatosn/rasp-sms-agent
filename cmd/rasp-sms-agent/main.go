@@ -1,10 +1,14 @@
+// Command rasp-sms-agent runs the standalone Go GSM/SIM800 modem daemon,
+// discovering local USB serial modems natively without udev or libGammu and
+// bridging them to a central RaspSMS server over WebSocket/HTTP.
 package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,23 +20,33 @@ import (
 )
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
-	log.SetPrefix("[rasp-sms-agent] ")
+	os.Exit(run(os.Args[1:]))
+}
 
-	cfg, err := config.ParseFlags(os.Args[1:])
+func run(args []string) int {
+	cfg, err := config.ParseFlags(args)
 	if err != nil {
-		log.Fatalf("flag parse error: %v", err)
+		slog.Error("flag parse error", "err", err)
+		return 2
 	}
+
+	level := slog.LevelInfo
+	if cfg.Verbose {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
 
 	creds, err := config.LoadCredentials(cfg.CredentialsPath())
 	if err != nil {
-		log.Printf("warning: failed loading %s: %v", cfg.CredentialsPath(), err)
+		logger.Warn("failed loading persisted credentials", "path", cfg.CredentialsPath(), "err", err)
 	}
 	if cfg.ServerURL == "" && creds != nil {
 		cfg.ServerURL = creds.ServerURL
 	}
 	if cfg.ServerURL == "" {
-		log.Fatal("missing --server (or AGENT_SERVER) URL")
+		logger.Error("missing --server (or AGENT_SERVER) URL")
+		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -42,8 +56,9 @@ func main() {
 	mgr := modem.NewManager(modem.ManagerConfig{
 		Scanner:           scanner,
 		Opener:            serial.RealOpener{},
+		Logger:            logger.With("component", "modem"),
 		PreferredBaud:     cfg.BaudRate,
-		SimPIN:            cfg.SimPIN,
+		SIMPIN:            cfg.SIMPIN,
 		ScanInterval:      cfg.ScanInterval,
 		PollInterval:      cfg.PollInterval,
 		TelemetryInterval: cfg.TelemetryInterval,
@@ -58,11 +73,12 @@ func main() {
 		mgr.WakeAll,
 	)
 	if err != nil {
-		log.Fatalf("transport init error: %v", err)
+		logger.Error("transport init error", "err", err)
+		return 1
 	}
 	mgr.SetSink(client)
 
-	// Retry initial enrollment with backoff if the cloud server is starting up
+	// Retry initial enrollment with a clean timer if the cloud server is starting up.
 	for {
 		regCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		_, regErr := client.EnsureRegistered(regCtx)
@@ -71,21 +87,30 @@ func main() {
 			break
 		}
 		if ctx.Err() != nil {
-			return
+			return 0
 		}
-		log.Printf("registration attempt failed (%v); retrying in 5s...", regErr)
+		logger.Warn("registration attempt failed; retrying", "err", regErr, "retry_in", 5*time.Second)
+		retryTimer := time.NewTimer(5 * time.Second)
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
+			retryTimer.Stop()
+			return 0
+		case <-retryTimer.C:
 		}
 	}
 
-	log.Printf("starting rasp-sms-agent v%s (server=%s globs=%v)", config.Version, cfg.ServerURL, cfg.DeviceGlobs)
+	logger.Info("starting rasp-sms-agent",
+		"version", config.Version,
+		"server", cfg.ServerURL,
+		"globs", cfg.DeviceGlobs,
+	)
 
-	go mgr.Run(ctx)
-	client.Run(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { mgr.Run(ctx) })
+	wg.Go(func() { client.Run(ctx) })
+	wg.Wait()
 
 	mgr.StopAll()
-	log.Printf("shutdown complete")
+	logger.Info("shutdown complete")
+	return 0
 }

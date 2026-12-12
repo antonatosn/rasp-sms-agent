@@ -1,10 +1,11 @@
+// Package modem implements AT command/URC demultiplexing, ACK-gated SIM SMS
+// polling, multipart reassembly, and multi-modem hotplug supervision.
 package modem
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,6 +16,11 @@ import (
 )
 
 var (
+	// ErrPortClosed is returned when executing an AT command against a closed serial port.
+	ErrPortClosed = errors.New("serial port closed")
+	// ErrReaderStopped is returned when the serial reader goroutine exits mid-command.
+	ErrReaderStopped = errors.New("serial reader stopped")
+
 	cmtiRe = regexp.MustCompile(`^\+CMTI:\s*"[^"]*"\s*,\s*(\d+)`)
 	clipRe = regexp.MustCompile(`^\+CLIP:\s*"([^"]*)"`)
 	cmgsRe = regexp.MustCompile(`^\+CMGS:\s*(\d+)`)
@@ -22,11 +28,11 @@ var (
 
 // URCHandler receives unsolicited result codes asynchronously from the AT reader goroutine.
 type URCHandler struct {
-	OnCMTI func(slot int)
-	OnCDS  func(pduHex string)
-	OnCLIP func(caller string)
-	OnRing func()
-	OnCUSD func(line string)
+	OnCMTI  func(slot int)
+	OnCDS   func(pduHex string)
+	OnCLIP  func(caller string)
+	OnRing  func()
+	OnCUSD  func(line string)
 	OnFatal func(err error)
 }
 
@@ -42,6 +48,7 @@ type ATClient struct {
 	stateMu   sync.Mutex
 	closed    bool
 	doneCh    chan struct{}
+	wg        sync.WaitGroup
 	waitLines chan string
 	waitPmt   chan struct{}
 	inCmd     bool
@@ -59,11 +66,11 @@ func NewATClient(port serial.Port, urc URCHandler, verbose bool, logFn func(stri
 		waitLines: make(chan string, 128),
 		waitPmt:   make(chan struct{}, 4),
 	}
-	go c.readLoop()
+	c.wg.Go(c.readLoop)
 	return c
 }
 
-// Close closes the underlying serial port and stops the reader goroutine.
+// Close closes the underlying serial port and waits for the reader goroutine to exit.
 func (c *ATClient) Close() error {
 	c.stateMu.Lock()
 	if c.closed {
@@ -72,8 +79,9 @@ func (c *ATClient) Close() error {
 	}
 	c.closed = true
 	c.stateMu.Unlock()
+
 	err := c.port.Close()
-	<-c.doneCh
+	c.wg.Wait()
 	return err
 }
 
@@ -92,14 +100,8 @@ func (c *ATClient) readLoop() {
 	for {
 		n, err := c.port.Read(buf)
 		if err != nil {
-			if !c.isClosed() && !errors.Is(err, io.EOF) {
-				if c.urc.OnFatal != nil {
-					c.urc.OnFatal(err)
-				}
-			} else if !c.isClosed() && errors.Is(err, io.EOF) {
-				if c.urc.OnFatal != nil {
-					c.urc.OnFatal(err)
-				}
+			if !c.isClosed() && c.urc.OnFatal != nil {
+				c.urc.OnFatal(err)
 			}
 			return
 		}
@@ -110,7 +112,7 @@ func (c *ATClient) readLoop() {
 			continue
 		}
 
-		for i := 0; i < n; i++ {
+		for i := range n {
 			b := buf[i]
 			if b == '\r' || b == '\n' {
 				line := strings.TrimSpace(lineAcc.String())
@@ -121,17 +123,18 @@ func (c *ATClient) readLoop() {
 				continue
 			}
 			lineAcc.WriteByte(b)
-			// Detect SMS PDU prompt "> " (no trailing newline!)
-			cur := lineAcc.String()
-			if cur == ">" || cur == "> " {
-				c.stateMu.Lock()
-				inCmd := c.inCmd
-				c.stateMu.Unlock()
-				if inCmd {
-					lineAcc.Reset()
-					select {
-					case c.waitPmt <- struct{}{}:
-					default:
+			// Detect SMS PDU prompt "> " (no trailing newline).
+			if lineAcc.Len() <= 2 {
+				if cur := lineAcc.String(); cur == ">" || cur == "> " {
+					c.stateMu.Lock()
+					inCmd := c.inCmd
+					c.stateMu.Unlock()
+					if inCmd {
+						lineAcc.Reset()
+						select {
+						case c.waitPmt <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}
@@ -154,7 +157,7 @@ func (c *ATClient) dispatchLine(line string, expectCDSHex bool) bool {
 	up := strings.ToUpper(line)
 	switch {
 	case strings.HasPrefix(up, "+CDS:"):
-		// SIM800 emits `+CDS: <len>` followed by the hex PDU on the next line
+		// SIM800 emits `+CDS: <len>` followed by the hex PDU on the next line.
 		return true
 
 	case strings.HasPrefix(up, "+CMTI:"):
@@ -204,7 +207,7 @@ func (c *ATClient) dispatchLine(line string, expectCDSHex bool) bool {
 	return false
 }
 
-func isTerminalATLine(line string) (terminal bool, isErr bool) {
+func isTerminalATLine(line string) (terminal, isErr bool) {
 	up := strings.ToUpper(strings.TrimSpace(line))
 	if up == "OK" {
 		return true, false
@@ -233,7 +236,7 @@ func (c *ATClient) Exec(ctx context.Context, cmd string, timeout time.Duration) 
 	defer c.cmdMu.Unlock()
 
 	if c.isClosed() {
-		return nil, errors.New("serial port closed")
+		return nil, ErrPortClosed
 	}
 
 	c.drainChannels()
@@ -262,11 +265,11 @@ func (c *ATClient) Exec(ctx context.Context, cmd string, timeout time.Duration) 
 		case <-ctx.Done():
 			return lines, ctx.Err()
 		case <-c.doneCh:
-			return lines, errors.New("serial reader stopped")
+			return lines, ErrReaderStopped
 		case <-timer.C:
 			return lines, fmt.Errorf("AT command %q timed out after %s", cmd, timeout)
 		case line := <-c.waitLines:
-			// Ignore echoed command line if echo happens to be enabled
+			// Ignore echoed command line if echo happens to be enabled.
 			if strings.EqualFold(strings.TrimSpace(line), strings.TrimSpace(cmd)) {
 				continue
 			}
@@ -288,7 +291,7 @@ func (c *ATClient) SendPDU(ctx context.Context, tpduLen int, pduHex string, time
 	defer c.cmdMu.Unlock()
 
 	if c.isClosed() {
-		return -1, errors.New("serial port closed")
+		return -1, ErrPortClosed
 	}
 
 	c.drainChannels()
@@ -316,7 +319,7 @@ func (c *ATClient) SendPDU(ctx context.Context, tpduLen int, pduHex string, time
 			_, _ = c.port.Write([]byte{0x1B})
 			return -1, ctx.Err()
 		case <-c.doneCh:
-			return -1, errors.New("serial reader stopped")
+			return -1, ErrReaderStopped
 		case <-promptTimer.C:
 			_, _ = c.port.Write([]byte{0x1B})
 			return -1, fmt.Errorf("timed out waiting for '>' prompt on %s", cmd)
@@ -342,7 +345,7 @@ func (c *ATClient) SendPDU(ctx context.Context, tpduLen int, pduHex string, time
 		case <-ctx.Done():
 			return tpmr, ctx.Err()
 		case <-c.doneCh:
-			return tpmr, errors.New("serial reader stopped")
+			return tpmr, ErrReaderStopped
 		case <-sendTimer.C:
 			return tpmr, fmt.Errorf("AT+CMGS timed out waiting for network ACK (%s)", timeout)
 		case line := <-c.waitLines:
@@ -386,7 +389,7 @@ func (c *ATClient) ExecUSSD(ctx context.Context, code string, timeout time.Durat
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case <-c.doneCh:
-		return "", errors.New("serial reader stopped")
+		return "", ErrReaderStopped
 	case reply := <-ch:
 		return reply, nil
 	case <-timer.C:

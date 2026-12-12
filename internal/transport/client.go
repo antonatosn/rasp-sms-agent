@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime"
@@ -19,6 +19,16 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/antonatosn/rasp-sms-agent/internal/config"
+)
+
+var (
+	// ErrMissingCredentials is returned when neither persisted credentials, an
+	// enrollment token, nor a pre-issued API key is configured.
+	ErrMissingCredentials = errors.New("no stored credentials and neither --enroll-token nor --api-key was provided")
+	// ErrNotConnected is returned when SendEventWaitACK is invoked while disconnected.
+	ErrNotConnected = errors.New("not connected to server")
+	// ErrNotRegistered is returned when attempting HTTP event delivery before registration.
+	ErrNotRegistered = errors.New("agent not registered")
 )
 
 // CommandExecutor handles server-dispatched commands and returns a CommandResult.
@@ -40,21 +50,22 @@ type Client struct {
 	httpClient *http.Client
 	dialer     *websocket.Dialer
 	startedAt  time.Time
+	logger     *slog.Logger
 
 	inventoryFn InventoryProvider
 	cmdExec     CommandExecutor
 	onReconnect ReconnectHook
 
-	connMu   sync.Mutex
-	wsConn   *websocket.Conn
-	writeMu  sync.Mutex
-	useHTTP  bool
+	connMu  sync.Mutex
+	wsConn  *websocket.Conn
+	writeMu sync.Mutex
+	useHTTP bool
 
 	ackMu      sync.Mutex
 	ackWaiters map[string]chan EventAck
 }
 
-// NewClient initializes a transport Client from config and optional loaded credentials.
+// NewClient initializes a transport Client from cfg and optional loaded credentials.
 func NewClient(
 	cfg *config.Config,
 	creds *config.Credentials,
@@ -81,15 +92,17 @@ func NewClient(
 
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: cfg.TLSInsecure, //nolint:gosec // Explicit opt-in dev flag
+		InsecureSkipVerify: cfg.TLSInsecure, //nolint:gosec // Explicit opt-in dev flag.
 	}
+	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport.TLSClientConfig = tlsCfg
+
 	httpClient := &http.Client{
-		Timeout: 20 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: tlsCfg,
-		},
+		Timeout:   20 * time.Second,
+		Transport: baseTransport,
 	}
 	dialer := &websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: 12 * time.Second,
 		TLSClientConfig:  tlsCfg,
 	}
@@ -102,6 +115,7 @@ func NewClient(
 		httpClient:  httpClient,
 		dialer:      dialer,
 		startedAt:   time.Now(),
+		logger:      slog.Default().With("component", "transport"),
 		inventoryFn: inventoryFn,
 		cmdExec:     cmdExec,
 		onReconnect: onReconnect,
@@ -148,7 +162,7 @@ func (c *Client) EnsureRegistered(ctx context.Context) (*config.Credentials, err
 		return c.creds, nil
 	}
 	if c.cfg.EnrollToken == "" {
-		return nil, errors.New("no stored credentials and neither --enroll-token nor --api-key was provided")
+		return nil, ErrMissingCredentials
 	}
 
 	host := c.HostInfo()
@@ -162,7 +176,10 @@ func (c *Client) EnsureRegistered(ctx context.Context) (*config.Credentials, err
 		AgentVersion: host.AgentVersion,
 		LocalIP:      host.LocalIP,
 	}
-	raw, _ := json.Marshal(reqBody)
+	raw, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal register request: %w", err)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpBase+"/register", bytes.NewReader(raw))
 	if err != nil {
@@ -175,13 +192,16 @@ func (c *Client) EnsureRegistered(ctx context.Context) (*config.Credentials, err
 	if err != nil {
 		return nil, fmt.Errorf("register request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read register response: %w", err)
+	}
 	var reg RegisterResponse
 	_ = json.Unmarshal(respBytes, &reg)
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !reg.OK || reg.APIKey == "" {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !reg.OK || reg.APIKey == "" {
 		detail := reg.Detail
 		if detail == "" {
 			detail = strings.TrimSpace(string(respBytes))
@@ -189,27 +209,23 @@ func (c *Client) EnsureRegistered(ctx context.Context) (*config.Credentials, err
 		return nil, fmt.Errorf("agent enrollment failed (HTTP %d): %s", resp.StatusCode, detail)
 	}
 
-	wsURL := c.wsURL
 	if reg.WSURL != "" {
-		wsURL = reg.WSURL
+		c.wsURL = reg.WSURL
 	}
-	httpBase := c.httpBase
 	if reg.HTTPBase != "" {
-		httpBase = reg.HTTPBase
+		c.httpBase = reg.HTTPBase
 	}
-	c.wsURL = wsURL
-	c.httpBase = httpBase
 	c.creds = &config.Credentials{
 		AgentID:   reg.AgentID,
 		APIKey:    reg.APIKey,
 		ServerURL: c.cfg.ServerURL,
-		WSURL:     wsURL,
-		HTTPBase:  httpBase,
+		WSURL:     c.wsURL,
+		HTTPBase:  c.httpBase,
 	}
 	if err := config.SaveCredentials(c.cfg.CredentialsPath(), c.creds); err != nil {
-		log.Printf("[transport] warning: could not persist credentials to %s: %v", c.cfg.CredentialsPath(), err)
+		c.logger.Warn("could not persist credentials", "path", c.cfg.CredentialsPath(), "err", err)
 	} else {
-		log.Printf("[transport] registered as agent_id=%s (credentials saved to %s)", reg.AgentID, c.cfg.CredentialsPath())
+		c.logger.Info("registered agent", "agent_id", reg.AgentID, "credentials_path", c.cfg.CredentialsPath())
 	}
 	return c.creds, nil
 }
@@ -224,7 +240,7 @@ func (c *Client) Run(ctx context.Context) {
 			return
 		}
 
-		// After 2 consecutive WS failures, run HTTP fallback loop for 60s before retrying WS upgrade
+		// After 2 consecutive WS failures, run HTTP fallback loop for 60s before retrying WS upgrade.
 		if wsFailures >= 2 {
 			c.runHTTPFallbackWindow(ctx, 60*time.Second)
 			wsFailures = 0
@@ -238,7 +254,7 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		if err != nil {
 			wsFailures++
-			log.Printf("[transport] WebSocket session ended (%v); retry in %s", err, backoff)
+			c.logger.Warn("WebSocket session ended", "err", err, "retry_in", backoff)
 		} else {
 			wsFailures = 0
 			backoff = time.Second
@@ -251,15 +267,12 @@ func (c *Client) Run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
-		}
+		backoff = min(backoff*2, 30*time.Second)
 	}
 }
 
 func (c *Client) authHeaders() http.Header {
-	h := make(http.Header)
+	h := make(http.Header, 2)
 	if c.creds != nil {
 		h.Set("Authorization", "Bearer "+c.creds.APIKey)
 		h.Set("X-Agent-ID", c.creds.AgentID)
@@ -281,7 +294,11 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 	c.useHTTP = false
 	c.connMu.Unlock()
 
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	var sessWG sync.WaitGroup
+
 	defer func() {
+		sessCancel()
 		c.connMu.Lock()
 		if c.wsConn == conn {
 			c.wsConn = nil
@@ -289,23 +306,22 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 		c.connMu.Unlock()
 		_ = conn.Close()
 		c.failAllAckWaiters("websocket disconnected")
+		sessWG.Wait()
 	}()
 
-	log.Printf("[transport] connected WebSocket %s (agent_id=%s)", c.wsURL, c.creds.AgentID)
+	// Close the WebSocket proactively when ctx is cancelled so ReadMessage unblocks immediately.
+	stopClose := context.AfterFunc(sessCtx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
 
-	// Send initial hello + full modem inventory immediately
+	c.logger.Info("connected WebSocket", "url", c.wsURL, "agent_id", c.creds.AgentID)
+
+	// Send initial hello + full modem inventory immediately.
 	host := c.HostInfo()
-	if err := c.writeWSJSON(conn, map[string]any{
-		"type":          "hello",
-		"agent_id":      host.AgentID,
-		"label":         host.Label,
-		"hostname":      host.Hostname,
-		"machine_id":    host.MachineID,
-		"os":            host.OS,
-		"arch":          host.Arch,
-		"agent_version": host.AgentVersion,
-		"local_ip":      host.LocalIP,
-		"uptime_sec":    host.UptimeSec,
+	if err := c.writeWSJSON(conn, HelloEvent{
+		Type:     "hello",
+		HostInfo: host,
 	}); err != nil {
 		return err
 	}
@@ -319,14 +335,11 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 	}
 
 	if c.onReconnect != nil {
-		go c.onReconnect()
+		sessWG.Go(c.onReconnect)
 	}
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
-
-	// Periodic ping + telemetry loop on this WS session
-	go func() {
+	// Periodic ping + telemetry loop on this WS session.
+	sessWG.Go(func() {
 		telInterval := c.cfg.TelemetryInterval
 		if telInterval <= 0 {
 			telInterval = 15 * time.Second
@@ -341,7 +354,7 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 			case <-sessCtx.Done():
 				return
 			case <-pingTicker.C:
-				if err := c.writeWSJSON(conn, map[string]string{"type": "ping"}); err != nil {
+				if err := c.writeWSJSON(conn, PingEvent{Type: "ping"}); err != nil {
 					sessCancel()
 					return
 				}
@@ -358,7 +371,7 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 				}
 			}
 		}
-	}()
+	})
 
 	_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 	conn.SetPongHandler(func(string) error {
@@ -389,7 +402,9 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 		default:
 			var cmd ServerCommand
 			if err := json.Unmarshal(msgBytes, &cmd); err == nil && cmd.CmdID != "" {
-				go c.executeAndReply(sessCtx, cmd)
+				sessWG.Go(func() {
+					c.executeAndReply(sessCtx, cmd)
+				})
 			}
 		}
 	}
@@ -400,9 +415,12 @@ func (c *Client) runHTTPFallbackWindow(ctx context.Context, window time.Duration
 	c.useHTTP = true
 	c.connMu.Unlock()
 
-	log.Printf("[transport] switching to HTTP fallback (%s/heartbeat) for %s", c.httpBase, window)
+	c.logger.Info("switching to HTTP fallback", "endpoint", c.httpBase+"/heartbeat", "window", window)
+	var fallbackWG sync.WaitGroup
+	defer fallbackWG.Wait()
+
 	if c.onReconnect != nil {
-		go c.onReconnect()
+		fallbackWG.Go(c.onReconnect)
 	}
 
 	hbInterval := c.cfg.HeartbeatInterval
@@ -414,7 +432,7 @@ func (c *Client) runHTTPFallbackWindow(ctx context.Context, window time.Duration
 	defer deadline.Stop()
 	defer ticker.Stop()
 
-	c.doHTTPHeartbeat(ctx)
+	c.doHTTPHeartbeat(ctx, &fallbackWG)
 
 	for {
 		select {
@@ -423,25 +441,29 @@ func (c *Client) runHTTPFallbackWindow(ctx context.Context, window time.Duration
 		case <-deadline.C:
 			return
 		case <-ticker.C:
-			c.doHTTPHeartbeat(ctx)
+			c.doHTTPHeartbeat(ctx, &fallbackWG)
 		}
 	}
 }
 
-func (c *Client) doHTTPHeartbeat(ctx context.Context) {
+func (c *Client) doHTTPHeartbeat(ctx context.Context, wg *sync.WaitGroup) {
 	h := c.HostInfo()
-	payload := map[string]any{
-		"type":          "heartbeat",
-		"host":          h,
-		"uptime_sec":    h.UptimeSec,
-		"local_ip":      h.LocalIP,
-		"agent_version": h.AgentVersion,
-		"hostname":      h.Hostname,
-		"os":            h.OS,
-		"arch":          h.Arch,
-		"modems":        c.getModems(),
+	payload := HeartbeatRequest{
+		Type:         "heartbeat",
+		Host:         h,
+		UptimeSec:    h.UptimeSec,
+		LocalIP:      h.LocalIP,
+		AgentVersion: h.AgentVersion,
+		Hostname:     h.Hostname,
+		OS:           h.OS,
+		Arch:         h.Arch,
+		Modems:       c.getModems(),
 	}
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		c.logger.Warn("marshal HTTP heartbeat failed", "err", err)
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpBase+"/heartbeat", bytes.NewReader(raw))
 	if err != nil {
 		return
@@ -451,20 +473,24 @@ func (c *Client) doHTTPHeartbeat(ctx context.Context) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		log.Printf("[transport] HTTP heartbeat failed: %v", err)
+		c.logger.Warn("HTTP heartbeat failed", "err", err)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	var hbResp struct {
-		OK       bool            `json:"ok"`
-		Commands []ServerCommand `json:"commands"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&hbResp); err != nil {
+	var hbResp HeartbeatResponse
+	if err := json.UnmarshalRead(io.LimitReader(resp.Body, 2<<20), &hbResp); err != nil {
 		return
 	}
 	for _, cmd := range hbResp.Commands {
-		if cmd.CmdID != "" {
+		if cmd.CmdID == "" {
+			continue
+		}
+		if wg != nil {
+			wg.Go(func() {
+				c.executeAndReply(ctx, cmd)
+			})
+		} else {
 			go c.executeAndReply(ctx, cmd)
 		}
 	}
@@ -486,10 +512,14 @@ func (c *Client) getModems() []ModemSnapshot {
 }
 
 func (c *Client) writeWSJSON(conn *websocket.Conn, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("marshal ws frame: %w", err)
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	return conn.WriteJSON(v)
+	return conn.WriteMessage(websocket.TextMessage, raw)
 }
 
 // SendAsync sends an event over the active WebSocket or HTTP /events fallback without blocking on ACK.
@@ -546,16 +576,16 @@ func (c *Client) SendEventWaitACK(ctx context.Context, eventID string, payload a
 	if useHTTP {
 		return c.postHTTPEvent(ctx, payload)
 	}
-	return EventAck{}, errors.New("not connected to server")
+	return EventAck{}, ErrNotConnected
 }
 
 func (c *Client) postHTTPEvent(ctx context.Context, payload any) (EventAck, error) {
 	if c.creds == nil {
-		return EventAck{}, errors.New("agent not registered")
+		return EventAck{}, ErrNotRegistered
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return EventAck{}, err
+		return EventAck{}, fmt.Errorf("marshal HTTP event: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpBase+"/events", bytes.NewReader(raw))
 	if err != nil {
@@ -568,12 +598,15 @@ func (c *Client) postHTTPEvent(ctx context.Context, payload any) (EventAck, erro
 	if err != nil {
 		return EventAck{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return EventAck{}, fmt.Errorf("read HTTP /events response: %w", err)
+	}
 	var ack EventAck
 	_ = json.Unmarshal(body, &ack)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return ack, fmt.Errorf("HTTP /events status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return ack, nil

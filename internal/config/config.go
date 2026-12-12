@@ -1,9 +1,12 @@
+// Package config parses CLI flags and environment variables, derives server
+// endpoints, and atomically persists agent credentials on disk.
 package config
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,9 +20,15 @@ import (
 	"time"
 )
 
-const Version = "1.0.0"
+// Version is the semantic version reported by rasp-sms-agent during enrollment and heartbeats.
+const Version = "1.1.0"
 
-var sanitizeIDRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+var (
+	// ErrMissingServerURL is returned when no server URL is configured via flag, env, or credentials.
+	ErrMissingServerURL = errors.New("server URL is required")
+
+	sanitizeIDRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+)
 
 // Config holds runtime configuration for the rasp-sms-agent daemon.
 type Config struct {
@@ -31,7 +40,7 @@ type Config struct {
 	StateDir          string
 	DeviceGlobs       []string
 	BaudRate          int
-	SimPIN            string
+	SIMPIN            string
 	TLSInsecure       bool
 	ScanInterval      time.Duration
 	PollInterval      time.Duration
@@ -40,14 +49,14 @@ type Config struct {
 	Verbose           bool
 }
 
-// Credentials represents the persisted credentials.json file saved after enrollment.
+// Credentials represents the persisted credentials.json file written after enrollment.
 type Credentials struct {
 	AgentID   string `json:"agent_id"`
 	APIKey    string `json:"api_key"`
 	ServerURL string `json:"server_url"`
-	WSURL     string `json:"ws_url,omitempty"`
-	HTTPBase  string `json:"http_base,omitempty"`
-	SavedAt   string `json:"saved_at,omitempty"`
+	WSURL     string `json:"ws_url,omitzero"`
+	HTTPBase  string `json:"http_base,omitzero"`
+	SavedAt   string `json:"saved_at,omitzero"`
 }
 
 func envOrDefault(key, def string) string {
@@ -89,7 +98,7 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return d
 }
 
-// ParseFlags parses CLI flags with environment variable defaults.
+// ParseFlags parses CLI flags with environment variable fallbacks.
 func ParseFlags(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("rasp-sms-agent", flag.ContinueOnError)
 
@@ -107,7 +116,7 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.StringVar(&cfg.StateDir, "state-dir", defaultStateDir, "Directory for credentials.json persistence")
 	fs.StringVar(&globsCSV, "device-globs", defaultGlobs, "Comma-separated serial device globs to scan")
 	fs.IntVar(&cfg.BaudRate, "baud", envInt("AGENT_BAUD", 115200), "Preferred serial baud rate (auto-fallback enabled)")
-	fs.StringVar(&cfg.SimPIN, "sim-pin", envOrDefault("AGENT_SIM_PIN", ""), "Optional SIM PIN code to unlock PIN-protected SIMs")
+	fs.StringVar(&cfg.SIMPIN, "sim-pin", envOrDefault("AGENT_SIM_PIN", ""), "Optional SIM PIN code to unlock PIN-protected SIMs")
 	fs.BoolVar(&cfg.TLSInsecure, "tls-insecure", envBool("AGENT_TLS_INSECURE", false), "Skip TLS certificate verification (dev only)")
 	fs.DurationVar(&cfg.ScanInterval, "scan-interval", envDuration("AGENT_SCAN_INTERVAL", 3*time.Second), "Serial device hotplug scan interval")
 	fs.DurationVar(&cfg.PollInterval, "poll-interval", envDuration("AGENT_POLL_INTERVAL", 2*time.Second), "SIM SMS storage polling interval")
@@ -119,7 +128,7 @@ func ParseFlags(args []string) (*Config, error) {
 		return nil, err
 	}
 
-	for _, part := range strings.Split(globsCSV, ",") {
+	for part := range strings.SplitSeq(globsCSV, ",") {
 		if p := strings.TrimSpace(part); p != "" {
 			cfg.DeviceGlobs = append(cfg.DeviceGlobs, p)
 		}
@@ -141,15 +150,27 @@ func (c *Config) CredentialsPath() string {
 	return filepath.Join(c.StateDir, "credentials.json")
 }
 
-// LoadCredentials reads credentials.json if it exists.
+// LoadCredentials reads credentials.json within its parent directory via os.Root
+// if it exists. A missing file returns (nil, nil).
 func LoadCredentials(path string) (*Credentials, error) {
-	raw, err := os.ReadFile(path)
+	dir, name := filepath.Dir(path), filepath.Base(path)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("open state dir %s: %w", dir, err)
 	}
+	defer func() { _ = root.Close() }()
+
+	raw, err := root.ReadFile(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read credentials %s: %w", path, err)
+	}
+
 	var creds Credentials
 	if err := json.Unmarshal(raw, &creds); err != nil {
 		return nil, fmt.Errorf("parse credentials %s: %w", path, err)
@@ -162,32 +183,64 @@ func LoadCredentials(path string) (*Credentials, error) {
 
 // SaveCredentials atomically writes credentials.json with 0600 permissions.
 func SaveCredentials(path string, creds *Credentials) error {
-	dir := filepath.Dir(path)
+	dir, name := filepath.Dir(path), filepath.Base(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir state dir %s: %w", dir, err)
 	}
 	if creds.SavedAt == "" {
 		creds.SavedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	data, err := json.MarshalIndent(creds, "", "  ")
+
+	data, err := json.Marshal(creds, jsontext.WithIndent("  "))
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal credentials: %w", err)
 	}
 	data = append(data, '\n')
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".credentials-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp credentials: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	tmpName := filepath.Base(tmpPath)
+
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod temp credentials: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("write temp credentials: %w", err)
 	}
-	_ = os.Chmod(tmp, 0o600)
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp credentials: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp credentials: %w", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open state dir %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := root.Rename(tmpName, name); err != nil {
 		return fmt.Errorf("rename credentials: %w", err)
 	}
+	cleanup = false
 	return nil
 }
 
-// SanitizeAgentID normalizes an agent identifier to 2..64 safe ASCII chars.
+// SanitizeAgentID normalizes an agent identifier to 2..64 safe ASCII characters.
 func SanitizeAgentID(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -201,7 +254,7 @@ func SanitizeAgentID(raw string) string {
 	return s
 }
 
-// DefaultAgentID builds a deterministic default agent_id from hostname and machine_id.
+// DefaultAgentID builds a deterministic default agent_id from hostname and machineID.
 func DefaultAgentID(hostname, machineID string) string {
 	base := SanitizeAgentID(hostname)
 	if len(base) >= 2 {
@@ -217,8 +270,7 @@ func DefaultAgentID(hostname, machineID string) string {
 func MachineID() string {
 	for _, candidate := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
 		if data, err := os.ReadFile(candidate); err == nil {
-			trimmed := strings.TrimSpace(string(data))
-			if trimmed != "" {
+			if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
 				sum := sha256.Sum256([]byte("rasp-sms-agent:" + trimmed))
 				return hex.EncodeToString(sum[:16])
 			}
@@ -229,7 +281,7 @@ func MachineID() string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// LocalIP returns the preferred non-loopback IPv4 address for diagnostics.
+// LocalIP returns the preferred non-loopback IPv4 address for host diagnostics.
 func LocalIP() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -263,10 +315,10 @@ func LocalIP() string {
 }
 
 // DeriveEndpoints returns (wsURL, httpBase) given a base server origin URL.
-func DeriveEndpoints(serverURL string) (string, string, error) {
+func DeriveEndpoints(serverURL string) (wsURL, httpBase string, err error) {
 	raw := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if raw == "" {
-		return "", "", errors.New("server URL is required")
+		return "", "", ErrMissingServerURL
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
@@ -275,15 +327,13 @@ func DeriveEndpoints(serverURL string) (string, string, error) {
 	if err != nil || u.Host == "" {
 		return "", "", fmt.Errorf("invalid server URL %q", serverURL)
 	}
-	httpScheme := "https"
-	wsScheme := "wss"
+
+	var httpScheme, wsScheme string
 	switch strings.ToLower(u.Scheme) {
 	case "http", "ws":
-		httpScheme = "http"
-		wsScheme = "ws"
+		httpScheme, wsScheme = "http", "ws"
 	case "https", "wss":
-		httpScheme = "https"
-		wsScheme = "wss"
+		httpScheme, wsScheme = "https", "wss"
 	default:
 		return "", "", fmt.Errorf("unsupported URL scheme %q", u.Scheme)
 	}
@@ -292,7 +342,7 @@ func DeriveEndpoints(serverURL string) (string, string, error) {
 	basePath = strings.TrimSuffix(basePath, "/api/agents/ws")
 	basePath = strings.TrimSuffix(basePath, "/api/agents")
 
-	wsURL := fmt.Sprintf("%s://%s%s/api/agents/ws", wsScheme, u.Host, basePath)
-	httpBase := fmt.Sprintf("%s://%s%s/api/agents", httpScheme, u.Host, basePath)
+	wsURL = fmt.Sprintf("%s://%s%s/api/agents/ws", wsScheme, u.Host, basePath)
+	httpBase = fmt.Sprintf("%s://%s%s/api/agents", httpScheme, u.Host, basePath)
 	return wsURL, httpBase, nil
 }

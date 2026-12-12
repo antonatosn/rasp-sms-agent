@@ -5,8 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,7 +70,7 @@ type WorkerOptions struct {
 	Opener            serial.Opener
 	Sink              EventSink
 	PreferredBaud     int
-	SimPIN            string
+	SIMPIN            string
 	PollInterval      time.Duration
 	TelemetryInterval time.Duration
 	MultipartTimeout  time.Duration
@@ -82,15 +83,18 @@ type Worker struct {
 	opts WorkerOptions
 	at   *ATClient
 
-	mu       sync.RWMutex
-	snap     transport.ModemSnapshot
-	refSeq   atomic.Uint32
+	mu     sync.RWMutex
+	snap   transport.ModemSnapshot
+	refSeq atomic.Uint32
 
-	wakeCh         chan struct{}
-	hangupPending  atomic.Bool
-	fatalOnce      sync.Once
-	cancel         context.CancelFunc
-	doneCh         chan struct{}
+	wakeCh        chan struct{}
+	hangupPending atomic.Bool
+	fatalOnce     sync.Once
+
+	lifeMu  sync.Mutex
+	cancel  context.CancelFunc
+	started bool
+	wg      sync.WaitGroup
 
 	mpFirstSeen map[mpKey]time.Time
 	cdsMu       sync.Mutex
@@ -98,7 +102,7 @@ type Worker struct {
 }
 
 // ProbeAndStart opens the serial port (auto-detecting baud rate), validates AT responsiveness,
-// reads SIM/modem identity (IMSI, IMEI, ICCID, MSISDN), and prepares the Worker for Run().
+// reads SIM/modem identity (IMSI, IMEI, ICCID, MSISDN), and prepares the Worker for Start().
 func ProbeAndStart(ctx context.Context, opts WorkerOptions) (*Worker, error) {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 2 * time.Second
@@ -113,7 +117,6 @@ func ProbeAndStart(ctx context.Context, opts WorkerOptions) (*Worker, error) {
 	w := &Worker{
 		opts:        opts,
 		wakeCh:      make(chan struct{}, 8),
-		doneCh:      make(chan struct{}),
 		mpFirstSeen: make(map[mpKey]time.Time),
 		snap: transport.ModemSnapshot{
 			TTYPath:      opts.PortInfo.Path,
@@ -121,7 +124,7 @@ func ProbeAndStart(ctx context.Context, opts WorkerOptions) (*Worker, error) {
 			USBPID:       opts.PortInfo.USBPID,
 			USBProduct:   opts.PortInfo.USBProduct,
 			USBPath:      opts.PortInfo.USBPath,
-			SimSize:      30,
+			SIMSize:      30,
 			ModemState:   "Connecting...",
 			NetworkState: "Searching...",
 		},
@@ -236,11 +239,13 @@ func (w *Worker) initializeModem(ctx context.Context) error {
 	_, _ = w.at.Exec(ctx, "AT+CMGF=0", 2*time.Second)
 	_, _ = w.at.Exec(ctx, `AT+CSCS="GSM"`, 2*time.Second)
 
-	// Query SIM PIN status (retry once if freshly booted)
+	// Query SIM PIN status (retry once if freshly booted).
 	cpin := w.probeCPIN(ctx)
-	if cpin == "SIM PIN" && w.opts.SimPIN != "" {
-		if _, err := w.at.Exec(ctx, fmt.Sprintf(`AT+CPIN="%s"`, w.opts.SimPIN), 5*time.Second); err == nil {
-			time.Sleep(1500 * time.Millisecond)
+	if cpin == "SIM PIN" && w.opts.SIMPIN != "" {
+		if _, err := w.at.Exec(ctx, fmt.Sprintf(`AT+CPIN="%s"`, w.opts.SIMPIN), 5*time.Second); err == nil {
+			if err := sleepContext(ctx, 1500*time.Millisecond); err != nil {
+				return err
+			}
 			cpin = w.probeCPIN(ctx)
 		}
 	}
@@ -254,7 +259,9 @@ func (w *Worker) initializeModem(ctx context.Context) error {
 	if cpin == "READY" {
 		imsi = w.probeDigits(ctx, "AT+CIMI")
 		if imsi == "" {
-			time.Sleep(500 * time.Millisecond)
+			if err := sleepContext(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
 			imsi = w.probeDigits(ctx, "AT+CIMI")
 		}
 		iccid = w.probeICCID(ctx)
@@ -296,19 +303,20 @@ func (w *Worker) initializeModem(ctx context.Context) error {
 }
 
 func (w *Worker) probeCPIN(ctx context.Context) string {
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		lines, err := w.at.Exec(ctx, "AT+CPIN?", 2500*time.Millisecond)
 		for _, ln := range lines {
-			up := strings.ToUpper(ln)
-			if strings.HasPrefix(up, "+CPIN:") {
-				return strings.TrimSpace(ln[len("+CPIN:"):])
+			if rest, ok := strings.CutPrefix(strings.ToUpper(ln), "+CPIN:"); ok {
+				return strings.TrimSpace(rest)
 			}
 		}
 		if err != nil && strings.Contains(strings.ToUpper(err.Error()), "SIM NOT INSERTED") {
 			return "NOT INSERTED"
 		}
 		if attempt == 0 {
-			time.Sleep(400 * time.Millisecond)
+			if err := sleepContext(ctx, 400*time.Millisecond); err != nil {
+				return ""
+			}
 		}
 	}
 	return ""
@@ -369,16 +377,13 @@ func (w *Worker) Snapshot() transport.ModemSnapshot {
 	defer w.mu.RUnlock()
 	cp := w.snap
 	if w.snap.CSQRSSI != nil {
-		v := *w.snap.CSQRSSI
-		cp.CSQRSSI = &v
+		cp.CSQRSSI = new(*w.snap.CSQRSSI)
 	}
 	if w.snap.Signal != nil {
-		v := *w.snap.Signal
-		cp.Signal = &v
+		cp.Signal = new(*w.snap.Signal)
 	}
 	if w.snap.SignalDBm != nil {
-		v := *w.snap.SignalDBm
-		cp.SignalDBm = &v
+		cp.SignalDBm = new(*w.snap.SignalDBm)
 	}
 	return cp
 }
@@ -392,23 +397,41 @@ func (w *Worker) Wake() {
 }
 
 // Start launches the per-modem background polling and telemetry goroutine.
+// Calling Start more than once is a no-op.
 func (w *Worker) Start(parentCtx context.Context) {
+	w.lifeMu.Lock()
+	if w.started {
+		w.lifeMu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	w.cancel = cancel
-	go w.runLoop(ctx)
+	w.started = true
+	w.lifeMu.Unlock()
+
+	w.wg.Go(func() {
+		w.runLoop(ctx)
+	})
 }
 
 // Stop stops the worker goroutine and closes the serial port.
+// Stop is idempotent and safe to call even if Start was never invoked.
 func (w *Worker) Stop() {
-	if w.cancel != nil {
-		w.cancel()
+	w.lifeMu.Lock()
+	cancel := w.cancel
+	w.cancel = nil
+	w.lifeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	_ = w.at.Close()
-	<-w.doneCh
+	if w.at != nil {
+		_ = w.at.Close()
+	}
+	w.wg.Wait()
 }
 
 func (w *Worker) runLoop(ctx context.Context) {
-	defer close(w.doneCh)
 	pollTicker := time.NewTicker(w.opts.PollInterval)
 	telTicker := time.NewTicker(w.opts.TelemetryInterval)
 	defer pollTicker.Stop()
@@ -446,10 +469,9 @@ func (w *Worker) RefreshTelemetry(ctx context.Context) error {
 		for _, ln := range lines {
 			if m := csqRe.FindStringSubmatch(ln); len(m) == 2 {
 				if rssi, err := strconv.Atoi(m[1]); err == nil && rssi >= 0 && rssi <= 31 {
-					c := rssi
-					d := -113 + 2*rssi
-					pct := int(float64(rssi)/31.0*100.0 + 0.5)
-					csqPtr, dbmPtr, sigPtr = &c, &d, &pct
+					csqPtr = new(rssi)
+					dbmPtr = new(-113 + 2*rssi)
+					sigPtr = new(int(float64(rssi)/31.0*100.0 + 0.5))
 				}
 			}
 		}
@@ -521,10 +543,10 @@ func (w *Worker) RefreshTelemetry(ctx context.Context) error {
 		w.snap.NetName = netName
 	}
 	if simUsed >= 0 {
-		w.snap.SimUsed = simUsed
+		w.snap.SIMUsed = simUsed
 	}
 	if simSize > 0 {
-		w.snap.SimSize = simSize
+		w.snap.SIMSize = simSize
 	}
 	return nil
 }
@@ -592,8 +614,7 @@ func (w *Worker) flushPendingCDS(ctx context.Context) {
 		w.cdsMu.Unlock()
 		return
 	}
-	batch := make([]transport.DeliveryReportEvent, len(w.pendingCDS))
-	copy(batch, w.pendingCDS)
+	batch := slices.Clone(w.pendingCDS)
 	w.cdsMu.Unlock()
 
 	var remaining []transport.DeliveryReportEvent
@@ -664,11 +685,9 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 	}
 
 	if len(slots) == 0 {
-		for k := range w.mpFirstSeen {
-			delete(w.mpFirstSeen, k)
-		}
+		clear(w.mpFirstSeen)
 		w.mu.Lock()
-		w.snap.SimUsed = 0
+		w.snap.SIMUsed = 0
 		w.mu.Unlock()
 		return 0, nil
 	}
@@ -694,7 +713,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 				StatusText:     dec.StatusText,
 				DeliveryStatus: dec.DeliveryStatus,
 				SMSCDateTime:   dec.DischargeTime.UTC().Format(time.RFC3339),
-				SimSlots:       []int{rs.slot},
+				SIMSlots:       []int{rs.slot},
 			}
 			if w.emitAndDeleteSlots(ctx, ev.EventID, ev, []int{rs.slot}) {
 				deliveredCount++
@@ -703,7 +722,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 		}
 
 		if dec.UDH == nil || dec.UDH.Total <= 1 {
-			ev := transport.SmsReceivedEvent{
+			ev := transport.SMSReceivedEvent{
 				Type:       "sms_received",
 				EventID:    deterministicEventID("sms", mk, dec.Sender, dec.Timestamp.UTC().Format(time.RFC3339), dec.Text),
 				ModemKey:   mk,
@@ -715,7 +734,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 				SMSC:       dec.SMSC,
 				ClassCode:  dec.Class,
 				PartsCount: 1,
-				SimSlots:   []int{rs.slot},
+				SIMSlots:   []int{rs.slot},
 			}
 			if w.emitAndDeleteSlots(ctx, ev.EventID, ev, []int{rs.slot}) {
 				deliveredCount++
@@ -727,12 +746,11 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 		mpGroups[key] = append(mpGroups[key], storedPart{slot: rs.slot, dec: dec})
 	}
 
-	// Clean stale multipart timers for groups no longer on SIM
-	for k := range w.mpFirstSeen {
-		if _, exists := mpGroups[k]; !exists {
-			delete(w.mpFirstSeen, k)
-		}
-	}
+	// Clean stale multipart timers for groups no longer on SIM.
+	maps.DeleteFunc(w.mpFirstSeen, func(k mpKey, _ time.Time) bool {
+		_, exists := mpGroups[k]
+		return !exists
+	})
 
 	now := time.Now()
 	for key, group := range mpGroups {
@@ -756,11 +774,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 			continue
 		}
 
-		partNums := make([]int, 0, len(byPart))
-		for pn := range byPart {
-			partNums = append(partNums, pn)
-		}
-		sort.Ints(partNums)
+		partNums := slices.Sorted(maps.Keys(byPart))
 
 		var body strings.Builder
 		for _, pn := range partNums {
@@ -770,7 +784,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 		lastPart := byPart[partNums[len(partNums)-1]].dec
 		fullText := body.String()
 
-		ev := transport.SmsReceivedEvent{
+		ev := transport.SMSReceivedEvent{
 			Type:       "sms_received",
 			EventID:    deterministicEventID("mp", mk, key.sender, strconv.Itoa(key.ref), firstPart.Timestamp.UTC().Format(time.RFC3339), fullText),
 			ModemKey:   mk,
@@ -782,7 +796,7 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 			SMSC:       firstPart.SMSC,
 			ClassCode:  firstPart.Class,
 			PartsCount: len(partNums),
-			SimSlots:   allSlots,
+			SIMSlots:   allSlots,
 		}
 		if w.emitAndDeleteSlots(ctx, ev.EventID, ev, allSlots) {
 			delete(w.mpFirstSeen, key)
@@ -877,8 +891,8 @@ func (w *Worker) SendUSSD(ctx context.Context, code string, timeout time.Duratio
 // FlushSIM deletes all messages from SIM storage and refreshes storage counters.
 func (w *Worker) FlushSIM(ctx context.Context) (deleted int, simUsed int, simSize int, err error) {
 	w.mu.RLock()
-	before := w.snap.SimUsed
-	sz := w.snap.SimSize
+	before := w.snap.SIMUsed
+	sz := w.snap.SIMSize
 	w.mu.RUnlock()
 
 	if _, err = w.at.Exec(ctx, "AT+CMGD=1,4", 10*time.Second); err != nil {
@@ -899,12 +913,10 @@ func (w *Worker) FlushSIM(ctx context.Context) (deleted int, simUsed int, simSiz
 		deleted = before
 	}
 
-	for k := range w.mpFirstSeen {
-		delete(w.mpFirstSeen, k)
-	}
+	clear(w.mpFirstSeen)
 	_ = w.RefreshTelemetry(ctx)
 	w.mu.RLock()
-	simUsed, simSize = w.snap.SimUsed, w.snap.SimSize
+	simUsed, simSize = w.snap.SIMUsed, w.snap.SIMSize
 	w.mu.RUnlock()
 	return deleted, simUsed, simSize, err
 }
@@ -912,21 +924,32 @@ func (w *Worker) FlushSIM(ctx context.Context) (deleted int, simUsed int, simSiz
 // Reinit soft-resets (ATZ) or hard-restarts (AT+CFUN=1,1) the modem and re-initializes it.
 func (w *Worker) Reinit(ctx context.Context, hard bool) (string, error) {
 	cmd := "ATZ"
+	delay := 500 * time.Millisecond
 	if hard {
 		cmd = "AT+CFUN=1,1"
+		delay = 3 * time.Second
 	}
 	if _, err := w.at.Exec(ctx, cmd, 8*time.Second); err != nil {
 		return "", err
 	}
-	if hard {
-		time.Sleep(3 * time.Second)
-	} else {
-		time.Sleep(500 * time.Millisecond)
+	if err := sleepContext(ctx, delay); err != nil {
+		return "", err
 	}
 	if err := w.initializeModem(ctx); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("%s complete (state=%s)", cmd, w.Snapshot().ModemState), nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func deterministicEventID(parts ...string) string {

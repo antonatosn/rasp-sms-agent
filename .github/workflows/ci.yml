@@ -1,4 +1,4 @@
-name: CI — Go Vet, Tests & Cross-Builds
+name: CI — Go 1.27 Style, Vet, Tests & Cross-Builds
 
 on:
   push:
@@ -11,18 +11,30 @@ permissions:
 
 jobs:
   go-ci:
-    name: Go 1.24 (Vet + Race Tests + Linux Cross-Builds)
+    name: Go 1.27 (Format + Fix + Vet + Race Tests + Cross-Builds)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Go 1.24
-        uses: actions/setup-go@v5
+      - name: Set up Go 1.27
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.24"
+          go-version: "1.27"
           cache-dependency-path: go.sum
+
+      - name: Check gofmt formatting
+        run: |
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt -s:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check Go 1.27 modernizers (go fix -diff)
+        run: go fix -diff ./...
 
       - name: Run go vet
         run: go vet ./...
@@ -31,6 +43,9 @@ jobs:
         run: |
           go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
           go tool cover -func=coverage.out
+
+      - name: Verify PDU Benchmarks
+        run: go test -run='^$' -bench=. -benchtime=50ms ./internal/pdu
 
       - name: Verify Zero-CGo Static Cross-Builds (amd64, arm64, armv7)
         run: |
@@ -45,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run ShellCheck on install.sh
         run: shellcheck -S error install.sh

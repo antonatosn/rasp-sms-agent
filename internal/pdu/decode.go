@@ -271,10 +271,7 @@ func decodeDeliver(raw []byte, pos int, firstOctet byte, smsc string) (*DecodedP
 				udhBits := udhBytes * 8
 				fillBits := (7 - (udhBits % 7)) % 7
 				udhSeptets := (udhBits + fillBits) / 7
-				textSeptets := udl - udhSeptets
-				if textSeptets < 0 {
-					textSeptets = 0
-				}
+				textSeptets := max(udl-udhSeptets, 0)
 				septets := UnpackGSM7(ud[udhBytes:], textSeptets, fillBits)
 				text = DecodeGSM7Septets(septets)
 			}

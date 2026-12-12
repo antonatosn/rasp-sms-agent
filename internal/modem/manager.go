@@ -1,10 +1,12 @@
 package modem
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"log"
-	"sort"
+	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,7 @@ type Manager struct {
 	scanner           *discovery.Scanner
 	opener            serial.Opener
 	sink              EventSink
+	logger            *slog.Logger
 	preferredBaud     int
 	simPIN            string
 	scanInterval      time.Duration
@@ -38,7 +41,6 @@ type Manager struct {
 	portKey     map[string]string
 	ignoredPort map[string]string // secondary tty interface of an already-bound multi-interface modem
 	backoffs    map[string]*backoffState
-	runCtx      context.Context
 }
 
 // ManagerConfig holds dependencies and intervals for Manager.
@@ -46,8 +48,9 @@ type ManagerConfig struct {
 	Scanner           *discovery.Scanner
 	Opener            serial.Opener
 	Sink              EventSink
+	Logger            *slog.Logger
 	PreferredBaud     int
-	SimPIN            string
+	SIMPIN            string
 	ScanInterval      time.Duration
 	PollInterval      time.Duration
 	TelemetryInterval time.Duration
@@ -65,12 +68,17 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.TelemetryInterval <= 0 {
 		cfg.TelemetryInterval = 15 * time.Second
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default().With("component", "modem")
+	}
 	return &Manager{
 		scanner:           cfg.Scanner,
 		opener:            cfg.Opener,
 		sink:              cfg.Sink,
+		logger:            logger,
 		preferredBaud:     cfg.PreferredBaud,
-		simPIN:            cfg.SimPIN,
+		simPIN:            cfg.SIMPIN,
 		scanInterval:      cfg.ScanInterval,
 		pollInterval:      cfg.PollInterval,
 		telemetryInterval: cfg.TelemetryInterval,
@@ -92,10 +100,6 @@ func (m *Manager) SetSink(sink EventSink) {
 
 // Run starts continuous serial hotplug discovery until ctx is cancelled.
 func (m *Manager) Run(ctx context.Context) {
-	m.mu.Lock()
-	m.runCtx = ctx
-	m.mu.Unlock()
-
 	m.ScanOnce(ctx)
 
 	ticker := time.NewTicker(m.scanInterval)
@@ -119,9 +123,9 @@ func (m *Manager) StopAll() {
 	for _, w := range m.byPort {
 		workers = append(workers, w)
 	}
-	m.byPort = make(map[string]*Worker)
-	m.byKey = make(map[string]*Worker)
-	m.portKey = make(map[string]string)
+	clear(m.byPort)
+	clear(m.byKey)
+	clear(m.portKey)
 	m.mu.Unlock()
 
 	for _, w := range workers {
@@ -146,8 +150,8 @@ func (m *Manager) Snapshots() []transport.ModemSnapshot {
 		out = append(out, w.Snapshot())
 	}
 	m.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ModemKey < out[j].ModemKey
+	slices.SortFunc(out, func(a, b transport.ModemSnapshot) int {
+		return cmp.Compare(a.ModemKey, b.ModemKey)
 	})
 	return out
 }
@@ -160,7 +164,7 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		present[p.Path] = p
 	}
 
-	// 1. Detach workers whose serial port disappeared + clear backoff/ignored entries for removed ports
+	// 1. Detach workers whose serial port disappeared + clear backoff/ignored entries for removed ports.
 	var removedPorts []string
 	m.mu.Lock()
 	for portPath := range m.byPort {
@@ -168,23 +172,21 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 			removedPorts = append(removedPorts, portPath)
 		}
 	}
-	for portPath := range m.backoffs {
-		if _, ok := present[portPath]; !ok {
-			delete(m.backoffs, portPath)
-		}
-	}
-	for portPath := range m.ignoredPort {
-		if _, ok := present[portPath]; !ok {
-			delete(m.ignoredPort, portPath)
-		}
-	}
+	maps.DeleteFunc(m.backoffs, func(portPath string, _ *backoffState) bool {
+		_, ok := present[portPath]
+		return !ok
+	})
+	maps.DeleteFunc(m.ignoredPort, func(portPath, _ string) bool {
+		_, ok := present[portPath]
+		return !ok
+	})
 	m.mu.Unlock()
 
 	for _, portPath := range removedPorts {
 		m.detachPort(portPath, "device unplugged")
 	}
 
-	// 2. Probe any newly appeared ports not currently active, ignored, or in backoff
+	// 2. Probe any newly appeared ports not currently active, ignored, or in backoff.
 	now := time.Now()
 	for _, p := range ports {
 		if ctx.Err() != nil {
@@ -195,7 +197,6 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		_, ignored := m.ignoredPort[p.Path]
 		bo := m.backoffs[p.Path]
 		sink := m.sink
-		runCtx := m.runCtx
 		m.mu.RUnlock()
 
 		if active || ignored {
@@ -204,9 +205,6 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		if bo != nil && now.Before(bo.nextRetry) {
 			continue
 		}
-		if runCtx == nil {
-			runCtx = ctx
-		}
 
 		probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		w, err := ProbeAndStart(probeCtx, WorkerOptions{
@@ -214,11 +212,11 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 			Opener:            m.opener,
 			Sink:              sink,
 			PreferredBaud:     m.preferredBaud,
-			SimPIN:            m.simPIN,
+			SIMPIN:            m.simPIN,
 			PollInterval:      m.pollInterval,
 			TelemetryInterval: m.telemetryInterval,
 			Verbose:           m.verbose,
-			OnFatal: func(pp string, reason string) {
+			OnFatal: func(pp, reason string) {
 				m.detachPort(pp, reason)
 			},
 		})
@@ -226,19 +224,22 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 
 		if err != nil {
 			m.recordBackoff(p.Path)
-			log.Printf("[discovery] skipping %s: %v", p.Path, err)
+			m.logger.Debug("skipping serial port", "path", p.Path, "err", err)
 			continue
 		}
 
 		snap := w.Snapshot()
 		m.mu.Lock()
-		// Deduplicate multi-interface LTE modems exposing the same IMSI/IMEI on multiple ttyUSB ports
+		// Deduplicate multi-interface LTE modems exposing the same IMSI/IMEI on multiple ttyUSB ports.
 		if existing, dup := m.byKey[snap.ModemKey]; dup && existing != nil {
 			m.ignoredPort[p.Path] = snap.ModemKey
 			m.mu.Unlock()
 			_ = w.at.Close()
-			log.Printf("[discovery] ignoring auxiliary port %s (duplicate modem_key=%s already on %s)",
-				p.Path, snap.ModemKey, existing.Snapshot().TTYPath)
+			m.logger.Info("ignoring auxiliary modem port",
+				"path", p.Path,
+				"modem_key", snap.ModemKey,
+				"primary_tty", existing.Snapshot().TTYPath,
+			)
 			continue
 		}
 		delete(m.backoffs, p.Path)
@@ -247,9 +248,15 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		m.portKey[p.Path] = snap.ModemKey
 		m.mu.Unlock()
 
-		w.Start(runCtx)
-		log.Printf("[discovery] attached modem %s on %s (IMSI=%s IMEI=%s Net=%s)",
-			snap.ModemKey, p.Path, snap.IMSI, snap.IMEI, snap.NetName)
+		// Decouple worker lifetime from transient command contexts; Manager.StopAll / detachPort owns w.Stop().
+		w.Start(context.WithoutCancel(ctx))
+		m.logger.Info("attached modem",
+			"modem_key", snap.ModemKey,
+			"tty", p.Path,
+			"imsi", snap.IMSI,
+			"imei", snap.IMEI,
+			"network", snap.NetName,
+		)
 		if sink != nil {
 			sink.SendAsync(transport.ModemAttachedEvent{
 				Type:  "modem_attached",
@@ -271,9 +278,10 @@ func (m *Manager) recordBackoff(portPath string) {
 	}
 	bo.failures++
 	delay := 5 * time.Second
-	if bo.failures == 2 {
+	switch {
+	case bo.failures == 2:
 		delay = 15 * time.Second
-	} else if bo.failures >= 3 {
+	case bo.failures >= 3:
 		delay = 60 * time.Second
 	}
 	bo.nextRetry = time.Now().Add(delay)
@@ -292,17 +300,15 @@ func (m *Manager) detachPort(portPath, reason string) {
 	if m.byKey[key] == w {
 		delete(m.byKey, key)
 	}
-	// Allow any auxiliary ports for this modem to be re-evaluated if it replugs
-	for p, k := range m.ignoredPort {
-		if k == key {
-			delete(m.ignoredPort, p)
-		}
-	}
+	// Allow any auxiliary ports for this modem to be re-evaluated if it replugs.
+	maps.DeleteFunc(m.ignoredPort, func(_ string, k string) bool {
+		return k == key
+	})
 	sink := m.sink
 	m.mu.Unlock()
 
 	w.Stop()
-	log.Printf("[discovery] detached modem %s (%s): %s", key, portPath, reason)
+	m.logger.Info("detached modem", "modem_key", key, "tty", portPath, "reason", reason)
 	if sink != nil {
 		sink.SendAsync(transport.ModemDetachedEvent{
 			Type:     "modem_detached",
@@ -323,13 +329,12 @@ func (m *Manager) HandleCommand(ctx context.Context, cmd transport.ServerCommand
 
 	cmdType := strings.ToLower(strings.TrimSpace(cmd.Type))
 	if cmdType == "scan" {
-		// Clear non-modem backoffs on manual scan so freshly ready SIMs are picked up right away
+		// Clear non-modem backoffs on manual scan so freshly ready SIMs are picked up right away.
 		m.mu.Lock()
-		m.backoffs = make(map[string]*backoffState)
+		clear(m.backoffs)
 		m.mu.Unlock()
-		snaps := m.ScanOnce(ctx)
 		res.OK = true
-		res.Modems = snaps
+		res.Modems = m.ScanOnce(ctx)
 		return res
 	}
 
@@ -341,12 +346,11 @@ func (m *Manager) HandleCommand(ctx context.Context, cmd transport.ServerCommand
 		return res
 	}
 
-	timeout := time.Duration(cmd.TimeoutMs) * time.Millisecond
+	timeout := time.Duration(cmd.TimeoutMS) * time.Millisecond
 
 	switch cmdType {
 	case "send_sms":
-		reqDR := cmd.RequestDeliveryReport
-		tpmrs, ref, parts, err := w.SendSMS(ctx, cmd.Destination, cmd.Text, cmd.Unicode, reqDR)
+		tpmrs, ref, parts, err := w.SendSMS(ctx, cmd.Destination, cmd.Text, cmd.Unicode, cmd.RequestDeliveryReport)
 		if err != nil {
 			res.Error = err.Error()
 			return res
@@ -398,13 +402,12 @@ func (m *Manager) HandleCommand(ctx context.Context, cmd transport.ServerCommand
 		}
 		res.OK = true
 		res.Deleted = del
-		res.SimUsed = used
-		res.SimSize = size
+		res.SIMUsed = used
+		res.SIMSize = size
 		return res
 
-	case "reinit", "hard_reset", "reset_modem":
-		hard := cmd.Hard || cmdType == "hard_reset" || cmdType == "reset_modem"
-		msg, err := w.Reinit(ctx, hard)
+	case "reinit":
+		msg, err := w.Reinit(ctx, cmd.Hard)
 		if err != nil {
 			res.Error = err.Error()
 			return res
@@ -413,7 +416,17 @@ func (m *Manager) HandleCommand(ctx context.Context, cmd transport.ServerCommand
 		res.Message = msg
 		return res
 
-	case "poll_sms":
+	case "hard_reset":
+		msg, err := w.Reinit(ctx, true)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.OK = true
+		res.Message = msg
+		return res
+
+	case "poll_now":
 		found, err := w.PollSMS(ctx)
 		if err != nil {
 			res.Error = err.Error()
@@ -424,7 +437,7 @@ func (m *Manager) HandleCommand(ctx context.Context, cmd transport.ServerCommand
 		return res
 
 	default:
-		res.Error = fmt.Sprintf("unsupported command type %q", cmd.Type)
+		res.Error = fmt.Sprintf("unsupported command %q", cmd.Type)
 		return res
 	}
 }

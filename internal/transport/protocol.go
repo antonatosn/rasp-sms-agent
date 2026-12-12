@@ -1,3 +1,6 @@
+// Package transport implements agent enrollment registration, outbound
+// WebSocket framing, automatic HTTP fallback, command dispatch, and
+// ACK-correlated event delivery to the central RaspSMS server.
 package transport
 
 // ModemSnapshot represents the exported identity and live telemetry of a single USB modem.
@@ -19,8 +22,8 @@ type ModemSnapshot struct {
 	CSQRSSI      *int   `json:"csq_rssi"`
 	Signal       *int   `json:"signal"`
 	SignalDBm    *int   `json:"signal_dbm"`
-	SimUsed      int    `json:"sim_used"`
-	SimSize      int    `json:"sim_size"`
+	SIMUsed      int    `json:"sim_used"`
+	SIMSize      int    `json:"sim_size"`
 	ModemState   string `json:"modem_state"`
 	Ready        bool   `json:"ready"`
 }
@@ -28,7 +31,7 @@ type ModemSnapshot struct {
 // HostInfo describes the edge host running the Go agent.
 type HostInfo struct {
 	AgentID      string `json:"agent_id"`
-	Label        string `json:"label,omitempty"`
+	Label        string `json:"label,omitzero"`
 	Hostname     string `json:"hostname"`
 	MachineID    string `json:"machine_id"`
 	OS           string `json:"os"`
@@ -38,10 +41,40 @@ type HostInfo struct {
 	UptimeSec    int64  `json:"uptime_sec"`
 }
 
+// HelloEvent is the initial handshake frame sent immediately after connecting over WebSocket.
+type HelloEvent struct {
+	Type string `json:"type"`
+	HostInfo
+}
+
+// PingEvent is a WebSocket keepalive frame.
+type PingEvent struct {
+	Type string `json:"type"`
+}
+
+// HeartbeatRequest is posted to /api/agents/heartbeat during HTTP fallback mode.
+type HeartbeatRequest struct {
+	Type         string          `json:"type"`
+	Host         HostInfo        `json:"host"`
+	UptimeSec    int64           `json:"uptime_sec"`
+	LocalIP      string          `json:"local_ip"`
+	AgentVersion string          `json:"agent_version"`
+	Hostname     string          `json:"hostname"`
+	OS           string          `json:"os"`
+	Arch         string          `json:"arch"`
+	Modems       []ModemSnapshot `json:"modems"`
+}
+
+// HeartbeatResponse is returned by POST /api/agents/heartbeat with queued server commands.
+type HeartbeatResponse struct {
+	OK       bool            `json:"ok"`
+	Commands []ServerCommand `json:"commands"`
+}
+
 // RegisterRequest is sent to POST /api/agents/register using an enrollment token.
 type RegisterRequest struct {
-	AgentID      string `json:"agent_id,omitempty"`
-	Label        string `json:"label,omitempty"`
+	AgentID      string `json:"agent_id,omitzero"`
+	Label        string `json:"label,omitzero"`
 	Hostname     string `json:"hostname"`
 	MachineID    string `json:"machine_id"`
 	OS           string `json:"os"`
@@ -57,7 +90,7 @@ type RegisterResponse struct {
 	APIKey   string `json:"api_key"`
 	WSURL    string `json:"ws_url"`
 	HTTPBase string `json:"http_base"`
-	Detail   string `json:"detail,omitempty"`
+	Detail   string `json:"detail,omitzero"`
 }
 
 // EventAck is sent by the server to confirm durable persistence of an event_id.
@@ -65,48 +98,48 @@ type EventAck struct {
 	Type         string `json:"type"`
 	EventID      string `json:"event_id"`
 	OK           bool   `json:"ok"`
-	InboxID      int    `json:"inbox_id,omitempty"`
-	Deduplicated bool   `json:"deduplicated,omitempty"`
-	Error        string `json:"error,omitempty"`
+	InboxID      int    `json:"inbox_id,omitzero"`
+	Deduplicated bool   `json:"deduplicated,omitzero"`
+	Error        string `json:"error,omitzero"`
 }
 
 // ServerCommand represents a command dispatched from the main server to the agent.
 type ServerCommand struct {
 	Type                  string `json:"type"`
 	CmdID                 string `json:"cmd_id"`
-	ModemKey              string `json:"modem_key,omitempty"`
-	Destination           string `json:"destination,omitempty"`
-	Text                  string `json:"text,omitempty"`
-	Unicode               bool   `json:"unicode,omitempty"`
-	RequestDeliveryReport bool   `json:"request_delivery_report,omitempty"`
-	Command               string `json:"command,omitempty"`
-	Cmd                   string `json:"cmd,omitempty"`
-	Code                  string `json:"code,omitempty"`
-	TimeoutMs             int    `json:"timeout_ms,omitempty"`
-	Hard                  bool   `json:"hard,omitempty"`
+	ModemKey              string `json:"modem_key,omitzero"`
+	Destination           string `json:"destination,omitzero"`
+	Text                  string `json:"text,omitzero"`
+	Unicode               bool   `json:"unicode,omitzero"`
+	RequestDeliveryReport bool   `json:"request_delivery_report,omitzero"`
+	Command               string `json:"command,omitzero"`
+	Cmd                   string `json:"cmd,omitzero"`
+	Code                  string `json:"code,omitzero"`
+	TimeoutMS             int    `json:"timeout_ms,omitzero"`
+	Hard                  bool   `json:"hard,omitzero"`
 }
 
 // CommandResult is the reply sent back for a ServerCommand.
 type CommandResult struct {
 	Type     string          `json:"type"`
 	CmdID    string          `json:"cmd_id"`
-	ModemKey string          `json:"modem_key,omitempty"`
+	ModemKey string          `json:"modem_key,omitzero"`
 	OK       bool            `json:"ok"`
-	Error    string          `json:"error,omitempty"`
-	Message  string          `json:"message,omitempty"`
-	Response string          `json:"response,omitempty"`
+	Error    string          `json:"error,omitzero"`
+	Message  string          `json:"message,omitzero"`
+	Response string          `json:"response,omitzero"`
 	TPMRs    []int           `json:"tpmrs,omitempty"`
-	UDHRef   int             `json:"udh_ref,omitempty"`
-	Parts    int             `json:"parts,omitempty"`
-	Deleted  int             `json:"deleted,omitempty"`
-	SimUsed  int             `json:"sim_used,omitempty"`
-	SimSize  int             `json:"sim_size,omitempty"`
-	Found    int             `json:"found,omitempty"`
+	UDHRef   int             `json:"udh_ref,omitzero"`
+	Parts    int             `json:"parts,omitzero"`
+	Deleted  int             `json:"deleted,omitzero"`
+	SIMUsed  int             `json:"sim_used,omitzero"`
+	SIMSize  int             `json:"sim_size,omitzero"`
+	Found    int             `json:"found,omitzero"`
 	Modems   []ModemSnapshot `json:"modems,omitempty"`
 }
 
-// SmsReceivedEvent carries an assembled inbound SMS requiring server ACK before AT+CMGD.
-type SmsReceivedEvent struct {
+// SMSReceivedEvent carries an assembled inbound SMS requiring server ACK before AT+CMGD.
+type SMSReceivedEvent struct {
 	Type       string `json:"type"`
 	EventID    string `json:"event_id"`
 	ModemKey   string `json:"modem_key"`
@@ -118,7 +151,7 @@ type SmsReceivedEvent struct {
 	SMSC       string `json:"smsc"`
 	ClassCode  int    `json:"class_code"`
 	PartsCount int    `json:"parts_count"`
-	SimSlots   []int  `json:"sim_slots,omitempty"`
+	SIMSlots   []int  `json:"sim_slots,omitempty"`
 }
 
 // DeliveryReportEvent carries a carrier +CDS or stored Status_Report PDU.
@@ -132,7 +165,7 @@ type DeliveryReportEvent struct {
 	StatusText     string `json:"status_text"`
 	DeliveryStatus int    `json:"delivery_status"`
 	SMSCDateTime   string `json:"smsc_datetime"`
-	SimSlots       []int  `json:"sim_slots,omitempty"`
+	SIMSlots       []int  `json:"sim_slots,omitempty"`
 }
 
 // CallRingEvent reports an incoming call (+CLIP / RING) that was auto-hung up.
@@ -149,7 +182,7 @@ type ATLogEvent struct {
 	Type       string `json:"type"`
 	ModemKey   string `json:"modem_key"`
 	Line       string `json:"line"`
-	ModemState string `json:"modem_state,omitempty"`
+	ModemState string `json:"modem_state,omitzero"`
 }
 
 // InventoryEvent reports the full list of currently attached modems on this agent host.

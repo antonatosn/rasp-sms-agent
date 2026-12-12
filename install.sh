@@ -68,7 +68,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_ENV_DIR="/etc/sms-agent"
 AGENT_ENV_FILE="${AGENT_ENV_DIR}/env"
 AGENT_BIN_DEST="/usr/local/bin/rasp-sms-agent"
-GO_VERSION="${GO_VERSION:-1.24.3}"
+GO_VERSION="${GO_VERSION:-1.27.5}"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq

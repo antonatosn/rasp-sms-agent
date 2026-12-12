@@ -2,6 +2,7 @@ package pdu
 
 import (
 	"encoding/hex"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -32,8 +33,7 @@ func ParseUDH(ud []byte) (udhTotalBytes int, concat *ConcatUDH) {
 		return 0, nil
 	}
 	udhTotalBytes = 1 + udhl
-	raw := make([]byte, udhTotalBytes)
-	copy(raw, ud[:udhTotalBytes])
+	raw := slices.Clone(ud[:udhTotalBytes])
 
 	pos := 1
 	for pos+2 <= udhTotalBytes {

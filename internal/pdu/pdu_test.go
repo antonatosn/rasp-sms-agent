@@ -197,7 +197,7 @@ func TestDecodeAlphanumericSenderAndStatusReport(t *testing.T) {
 	pduBytes = append(pduBytes, 0x00, 0x04)
 	pduBytes = append(pduBytes, 0x0D, 0xD0) // Alphanumeric TON=5
 	pduBytes = append(pduBytes, packedSender...)
-	pduBytes = append(pduBytes, 0x00, 0x00)                         // PID, DCS=GSM7
+	pduBytes = append(pduBytes, 0x00, 0x00)                               // PID, DCS=GSM7
 	pduBytes = append(pduBytes, 0x62, 0x21, 0x21, 0x11, 0x00, 0x00, 0x80) // SCTS
 	pduBytes = append(pduBytes, byte(len(msgSeptets)))
 	pduBytes = append(pduBytes, msgPacked...)
@@ -232,5 +232,23 @@ func TestDecodeAlphanumericSenderAndStatusReport(t *testing.T) {
 	repFail, err := DecodePDU(hex.EncodeToString(cds))
 	if err != nil || repFail.StatusText != "Failed" || repFail.DeliveryStatus != 68 {
 		t.Fatalf("unexpected failed report: %+v err=%v", repFail, err)
+	}
+}
+
+func BenchmarkEncodeSubmitPDUs(b *testing.B) {
+	msg := strings.Repeat("Hello GSM-7 multipart benchmark € ", 8)
+	for b.Loop() {
+		if _, err := EncodeSubmitPDUs("+306912345678", msg, false, true, 0x2A); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodePDU(b *testing.B) {
+	cds := "00062A0C91039621436587622121110000806221211100508000"
+	for b.Loop() {
+		if _, err := DecodePDU(cds); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

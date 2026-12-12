@@ -2,8 +2,16 @@ package pdu
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+)
+
+var (
+	// ErrEmptyDestination is returned when encoding an SMS with an empty recipient.
+	ErrEmptyDestination = errors.New("empty destination number")
+	// ErrNonGSM7Text is returned if GSM-7 encoding encounters an unsupported rune.
+	ErrNonGSM7Text = errors.New("non-GSM7 text in GSM7 encoder")
 )
 
 // EncodedPart represents one ready-to-transmit SMS-SUBMIT PDU segment.
@@ -22,23 +30,23 @@ type EncodedPart struct {
 func encodeAddress(number string) ([]byte, error) {
 	cleaned := strings.TrimSpace(number)
 	tonNPI := byte(0x81) // Unknown/national + ISDN/telephone
-	if strings.HasPrefix(cleaned, "+") {
+	if rest, hasPlus := strings.CutPrefix(cleaned, "+"); hasPlus {
 		tonNPI = 0x91 // International + ISDN/telephone
-		cleaned = cleaned[1:]
+		cleaned = rest
 	}
 	if cleaned == "" {
-		return nil, fmt.Errorf("empty destination number")
+		return nil, ErrEmptyDestination
 	}
 	digits := make([]byte, 0, len(cleaned))
-	for i := 0; i < len(cleaned); i++ {
-		c := cleaned[i]
-		if c >= '0' && c <= '9' {
+	for i := range len(cleaned) {
+		switch c := cleaned[i]; {
+		case c >= '0' && c <= '9':
 			digits = append(digits, c-'0')
-		} else if c == '*' {
+		case c == '*':
 			digits = append(digits, 0x0A)
-		} else if c == '#' {
+		case c == '#':
 			digits = append(digits, 0x0B)
-		} else {
+		default:
 			return nil, fmt.Errorf("invalid destination digit %q in %q", c, number)
 		}
 	}
@@ -112,7 +120,7 @@ func EncodeSubmitPDUs(
 		} else {
 			septets, ok := EncodeGSM7Septets(partText)
 			if !ok {
-				return nil, fmt.Errorf("non-GSM7 text in GSM7 encoder")
+				return nil, ErrNonGSM7Text
 			}
 			if len(udh) > 0 {
 				udhBits := len(udh) * 8
