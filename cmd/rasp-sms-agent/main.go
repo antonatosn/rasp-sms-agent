@@ -21,10 +21,12 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:]))
 }
 
-func run(args []string) int {
+func run(ctx context.Context, args []string) int {
 	cfg, err := config.ParseFlags(args)
 	if err != nil {
 		slog.Error("flag parse error", "err", err)
@@ -53,9 +55,6 @@ func run(args []string) int {
 		logger.Error("missing --server (or AGENT_SERVER) URL")
 		return 2
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	scanner := discovery.NewScanner(cfg.DeviceGlobs)
 	mgr := modem.NewManager(modem.ManagerConfig{

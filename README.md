@@ -5,6 +5,7 @@
 [![Security](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml)
 [![Release](https://img.shields.io/github/v/release/antonatosn/rasp-sms-agent?sort=semver)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/antonatosn/rasp-sms-agent)](https://github.com/antonatosn/rasp-sms-agent/blob/main/go.mod)
+[![Coverage](https://img.shields.io/badge/coverage-%3E80%25%20enforced-brightgreen)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-agent/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-agent)
 [![License: MIT](https://img.shields.io/github/license/antonatosn/rasp-sms-agent)](LICENSE)
 
@@ -231,11 +232,13 @@ gofmt -s -l .
 go fix -diff ./...
 go vet ./...
 
-# Unit tests with race detector and coverage
-go test -v -race -cover ./...
+# Unit tests with race detector and coverage report (CI enforces >=80%)
+go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+go tool cover -func=coverage.out
 
-# PDU encoder/decoder benchmarks
+# PDU encoder/decoder benchmarks & fuzzer
 go test -run='^$' -bench=. ./internal/pdu
+go test -fuzz='^FuzzDecodePDU$' -fuzztime=10s ./internal/pdu
 ```
 
 ---

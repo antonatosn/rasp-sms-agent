@@ -262,3 +262,80 @@ func FuzzDecodePDU(f *testing.F) {
 		_, _ = DecodePDU(rawHex)
 	})
 }
+
+func TestPDUEdgeCasesAndErrorPaths(t *testing.T) {
+	// parseDCS classes and encodings.
+	for _, tc := range []struct {
+		dcs        byte
+		wantCoding string
+		wantClass  int
+	}{
+		{0x00, "Default_No_Compression", -1},
+		{0x04, "8bit", -1},
+		{0x08, "Unicode_No_Compression", -1},
+		{0x10, "Default_No_Compression", 0}, // Flash class 0
+		{0x11, "Default_No_Compression", 1},
+		{0x18, "Unicode_No_Compression", 0},
+		{0xF4, "8bit", 0},
+		{0xF1, "Default_No_Compression", 1},
+	} {
+		coding, classCode := parseDCS(tc.dcs)
+		if coding != tc.wantCoding || classCode != tc.wantClass {
+			t.Fatalf("parseDCS(0x%02X) = (%q, %d), want (%q, %d)", tc.dcs, coding, classCode, tc.wantCoding, tc.wantClass)
+		}
+	}
+
+	// 16-bit concat UDH (IEI 0x08).
+	udh16 := []byte{0x06, 0x08, 0x04, 0x12, 0x34, 0x03, 0x02}
+	nBytes, concat := ParseUDH(udh16)
+	if nBytes != 7 || concat == nil || !concat.Is16Bit || concat.Ref != 0x1234 || concat.Total != 3 || concat.Part != 2 {
+		t.Fatalf("unexpected 16-bit UDH parse: bytes=%d concat=%+v", nBytes, concat)
+	}
+	if nBytes, concat := ParseUDH([]byte{0x00}); nBytes != 0 || concat != nil {
+		t.Fatalf("expected empty UDH parse, got %d %+v", nBytes, concat)
+	}
+
+	// Destination encoding edge cases (*, #, empty, invalid char, too long).
+	if _, err := EncodeSubmitPDUs("*133#", "Balance", false, false, 1); err != nil {
+		t.Fatalf("EncodeSubmitPDUs(*133#) failed: %v", err)
+	}
+	if _, err := EncodeSubmitPDUs("", "hi", false, false, 1); err == nil {
+		t.Fatal("expected error for empty destination")
+	}
+	if _, err := EncodeSubmitPDUs("+30abc", "hi", false, false, 1); err == nil {
+		t.Fatal("expected error for non-digit destination")
+	}
+	if _, err := EncodeSubmitPDUs("+123456789012345678901", "hi", false, false, 1); err == nil {
+		t.Fatal("expected error for >20 digit destination")
+	}
+	if _, err := EncodeSubmitPDUs("+306912345678", strings.Repeat("A", 153*256), false, false, 1); err == nil {
+		t.Fatal("expected error for >255 SMS parts")
+	}
+
+	// GSM-7 / UCS-2 edge cases.
+	if PackGSM7(nil, 0) != nil || UnpackGSM7(nil, 0, 0) != nil {
+		t.Fatal("expected nil for empty PackGSM7/UnpackGSM7")
+	}
+	// 7 septets -> 49 bits -> totalBits%8 == 1 triggers trailing CR (0x0D) spare fill-bit rule.
+	septets, ok := EncodeGSM7Septets("1234567")
+	if !ok {
+		t.Fatal("EncodeGSM7Septets failed")
+	}
+	packed := PackGSM7(septets, 0)
+	if got := DecodeGSM7Septets(UnpackGSM7(packed, 7, 0)); got != "1234567" {
+		t.Fatalf("7-septet CR-pad roundtrip got %q", got)
+	}
+	if got := DecodeUCS2([]byte{0x00}); got != "" {
+		t.Fatalf("expected empty DecodeUCS2 on 1-byte odd input, got %q", got)
+	}
+
+	// DecodePDU error cases.
+	for _, bad := range []string{"", "ZZ", "00", "0003"} {
+		if _, err := DecodePDU(bad); err == nil {
+			t.Fatalf("expected DecodePDU(%q) to fail", bad)
+		}
+	}
+	if _, err := checkedByte(300, "test"); err == nil {
+		t.Fatal("expected checkedByte(300) error")
+	}
+}

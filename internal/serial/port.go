@@ -26,7 +26,7 @@ type Opener interface {
 type RealOpener struct{}
 
 type lockedPort struct {
-	port bugserial.Port
+	port Port
 	lock io.Closer
 }
 

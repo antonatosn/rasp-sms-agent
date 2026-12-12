@@ -329,7 +329,7 @@ func LocalIP() string {
 
 // DeriveEndpoints returns (wsURL, httpBase) given a base server origin URL.
 func DeriveEndpoints(serverURL string) (wsURL, httpBase string, err error) {
-	raw := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	raw := strings.TrimSpace(serverURL)
 	if raw == "" {
 		return "", "", ErrMissingServerURL
 	}

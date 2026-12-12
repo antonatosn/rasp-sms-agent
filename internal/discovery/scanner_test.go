@@ -26,24 +26,53 @@ func TestScannerGlobsAndSysfs(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(usbDev, "idProduct"), []byte("7523\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(usbDev, "product"), []byte("USB2.0-Serial\n"), 0o644)
 
-	// Point sysfs device path directly to usbIface (works on Windows without symlink privileges if dir exists,
-	// or create symlink if OS permits).
+	// Point sysfs device path directly to usbIface (or fall back if OS disallows symlinks).
 	deviceDir := filepath.Join(sysTTY, "ttyUSB0", "device")
 	if err := os.Symlink(usbIface, deviceDir); err != nil {
-		// Windows without Developer Mode may disallow symlinks; write directly in deviceDir to still test scan
 		_ = os.MkdirAll(deviceDir, 0o755)
 		_ = os.WriteFile(filepath.Join(deviceDir, "idVendor"), []byte("1a86\n"), 0o644)
 		_ = os.WriteFile(filepath.Join(deviceDir, "idProduct"), []byte("7523\n"), 0o644)
 		_ = os.WriteFile(filepath.Join(deviceDir, "product"), []byte("USB2.0-Serial\n"), 0o644)
 	}
 
-	sc := NewScanner([]string{filepath.Join(devDir, "ttyUSB*")})
+	// Also verify parent-walk fallback when device directory has no idVendor/idProduct.
+	ttyFile1 := filepath.Join(devDir, "ttyUSB1")
+	_ = os.WriteFile(ttyFile1, nil, 0o600)
+	_ = os.MkdirAll(filepath.Join(sysTTY, "ttyUSB1", "device"), 0o755)
+
+	// Verify overlapping globs, empty glob, and invalid glob pattern are handled cleanly.
+	sc := NewScanner([]string{
+		"",
+		"[invalid-glob",
+		filepath.Join(devDir, "ttyUSB*"),
+		filepath.Join(devDir, "ttyUSB0"),
+	})
 	sc.SysTTYDir = sysTTY
 	ports := sc.Scan()
-	if len(ports) != 1 {
-		t.Fatalf("expected 1 port, got %d", len(ports))
+	if len(ports) != 2 {
+		t.Fatalf("expected 2 deduplicated ports, got %d: %+v", len(ports), ports)
 	}
 	if ports[0].TTYName != "ttyUSB0" || ports[0].USBVID != "1a86" || ports[0].USBPID != "7523" || ports[0].USBProduct != "USB2.0-Serial" {
-		t.Fatalf("unexpected port info: %+v", ports[0])
+		t.Fatalf("unexpected port[0] info: %+v", ports[0])
+	}
+	if ports[1].TTYName != "ttyUSB1" || ports[1].USBVID != "" {
+		t.Fatalf("unexpected port[1] info: %+v", ports[1])
+	}
+}
+
+func TestNewScannerDefaultsAndNoSysfs(t *testing.T) {
+	sc := NewScanner(nil)
+	if len(sc.Globs) != 2 || sc.SysTTYDir != "/sys/class/tty" {
+		t.Fatalf("unexpected default scanner: %+v", sc)
+	}
+
+	tmp := t.TempDir()
+	tty := filepath.Join(tmp, "ttyACM0")
+	_ = os.WriteFile(tty, nil, 0o600)
+	sc2 := NewScanner([]string{filepath.Join(tmp, "ttyACM*")})
+	sc2.SysTTYDir = ""
+	ports := sc2.Scan()
+	if len(ports) != 1 || ports[0].TTYName != "ttyACM0" || ports[0].USBPath != "" {
+		t.Fatalf("unexpected scan without sysfs: %+v", ports)
 	}
 }

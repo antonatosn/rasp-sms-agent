@@ -296,3 +296,170 @@ func TestProtocolJSONWireCompatibility(t *testing.T) {
 		t.Fatalf("unexpected ModemSnapshot wire JSON: %s", s)
 	}
 }
+
+func TestRegistrationModesErrorsAndHTTPFallbackWindow(t *testing.T) {
+	t.Run("missing_credentials_error", func(t *testing.T) {
+		c, err := NewClient(&config.Config{ServerURL: "http://127.0.0.1:9999", StateDir: t.TempDir()}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.EnsureRegistered(t.Context()); !errors.Is(err, ErrMissingCredentials) {
+			t.Fatalf("expected ErrMissingCredentials, got %v", err)
+		}
+		if _, err := c.postHTTPEvent(t.Context(), map[string]string{"type": "ping"}); !errors.Is(err, ErrNotRegistered) {
+			t.Fatalf("expected ErrNotRegistered, got %v", err)
+		}
+	})
+
+	t.Run("invalid_server_url", func(t *testing.T) {
+		if _, err := NewClient(&config.Config{ServerURL: "ftp://bad.local"}, nil, nil, nil, nil); err == nil {
+			t.Fatal("expected error for unsupported scheme")
+		}
+	})
+
+	t.Run("preissued_api_key_and_override_urls", func(t *testing.T) {
+		c, err := NewClient(
+			&config.Config{
+				ServerURL: "https://sms.example.com",
+				AgentID:   "preissued-01",
+				APIKey:    "agt_preissued_secret",
+				StateDir:  t.TempDir(),
+			},
+			&config.Credentials{
+				ServerURL: "https://sms.example.com",
+				WSURL:     "wss://custom.example.com/ws",
+				HTTPBase:  "https://custom.example.com/api",
+			},
+			nil, nil, nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.wsURL != "wss://custom.example.com/ws" || c.httpBase != "https://custom.example.com/api" {
+			t.Fatalf("expected credential endpoint overrides, got ws=%q http=%q", c.wsURL, c.httpBase)
+		}
+		creds, err := c.EnsureRegistered(t.Context())
+		if err != nil || creds.AgentID != "preissued-01" || creds.APIKey != "agt_preissued_secret" {
+			t.Fatalf("preissued EnsureRegistered failed: creds=%+v err=%v", creds, err)
+		}
+		// Second call returns cached credentials immediately.
+		creds2, err := c.EnsureRegistered(t.Context())
+		if err != nil || creds2 != creds {
+			t.Fatalf("cached EnsureRegistered mismatch: %+v err=%v", creds2, err)
+		}
+	})
+
+	t.Run("register_server_errors", func(t *testing.T) {
+		mode := "http500"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch mode {
+			case "http500":
+				http.Error(w, "boom", http.StatusInternalServerError)
+			case "not_ok":
+				_ = json.MarshalWrite(w, RegisterResponse{OK: false, Detail: "expired token"})
+			case "event500":
+				http.Error(w, "db down", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(&config.Config{
+			ServerURL:   srv.URL,
+			EnrollToken: "agt_enroll_bad",
+			StateDir:    t.TempDir(),
+		}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.EnsureRegistered(t.Context()); err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("expected HTTP 500 error, got %v", err)
+		}
+
+		mode = "not_ok"
+		if _, err := c.EnsureRegistered(t.Context()); err == nil || !strings.Contains(err.Error(), "expired token") {
+			t.Fatalf("expected register detail error, got %v", err)
+		}
+
+		mode = "event500"
+		c.creds = &config.Credentials{AgentID: "a1", APIKey: "k1", ServerURL: srv.URL}
+		if _, err := c.postHTTPEvent(t.Context(), PingEvent{Type: "ping"}); err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("expected 503 error on postHTTPEvent, got %v", err)
+		}
+	})
+
+	t.Run("run_enters_http_fallback_window_and_unblocks_waiters", func(t *testing.T) {
+		hbHit := make(chan struct{}, 4)
+		reconnectHit := make(chan struct{}, 2)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/agents/ws":
+				http.Error(w, "ws blocked", http.StatusForbidden)
+			case "/api/agents/heartbeat":
+				select {
+				case hbHit <- struct{}{}:
+				default:
+				}
+				_ = json.MarshalWrite(w, HeartbeatResponse{OK: true})
+			case "/api/agents/events":
+				_ = json.MarshalWrite(w, EventAck{Type: "event_ack", OK: true})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(
+			&config.Config{
+				ServerURL:         srv.URL,
+				StateDir:          t.TempDir(),
+				HeartbeatInterval: 40 * time.Millisecond,
+			},
+			&config.Credentials{AgentID: "fb-1", APIKey: "agt_fb", ServerURL: srv.URL},
+			func() []ModemSnapshot { return nil },
+			nil,
+			func() {
+				select {
+				case reconnectHit <- struct{}{}:
+				default:
+				}
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			c.runHTTPFallbackWindow(ctx, 2*time.Second)
+		})
+
+		select {
+		case <-hbHit:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for HTTP fallback heartbeat")
+		}
+		select {
+		case <-reconnectHit:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for reconnect hook in HTTP fallback")
+		}
+
+		// Also verify failAllAckWaiters unblocks pending waiters.
+		waiter := make(chan EventAck, 1)
+		c.ackMu.Lock()
+		c.ackWaiters["evt_pending"] = waiter
+		c.ackMu.Unlock()
+		c.failAllAckWaiters("disconnected")
+		ack := <-waiter
+		if ack.OK || ack.Error != "disconnected" {
+			t.Fatalf("unexpected failed ack: %+v", ack)
+		}
+
+		cancel()
+		wg.Wait()
+	})
+}
