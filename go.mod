@@ -1,6 +1,6 @@
 module github.com/antonatosn/rasp-sms-agent
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/gorilla/websocket v1.5.3
