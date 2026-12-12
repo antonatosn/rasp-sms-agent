@@ -19,7 +19,9 @@ type ConcatUDH struct {
 
 // BuildConcatUDH8 constructs an 8-bit CSMS UDH: 05 00 03 <ref> <total> <part>.
 func BuildConcatUDH8(ref byte, total, part int) []byte {
-	return []byte{0x05, 0x00, 0x03, ref, byte(total), byte(part)}
+	t := min(max(total, 0), 0xFF)
+	p := min(max(part, 0), 0xFF)
+	return []byte{0x05, 0x00, 0x03, ref, byte(t), byte(p)}
 }
 
 // ParseUDH inspects the start of TP-UD bytes (where byte 0 is UDHL) and extracts

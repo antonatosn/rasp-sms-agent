@@ -20,8 +20,9 @@ import (
 	"time"
 )
 
-// Version is the semantic version reported by rasp-sms-agent during enrollment and heartbeats.
-const Version = "1.1.0"
+// Version is the semantic version reported by rasp-sms-agent during enrollment
+// and heartbeats. Release builds override it via -ldflags "-X ...config.Version=...".
+var Version = "1.1.0"
 
 var (
 	// ErrMissingServerURL is returned when no server URL is configured via flag, env, or credentials.
@@ -47,6 +48,7 @@ type Config struct {
 	TelemetryInterval time.Duration
 	HeartbeatInterval time.Duration
 	Verbose           bool
+	ShowVersion       bool
 }
 
 // Credentials represents the persisted credentials.json file written after enrollment.
@@ -123,6 +125,7 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.DurationVar(&cfg.TelemetryInterval, "telemetry-interval", envDuration("AGENT_TELEMETRY_INTERVAL", 15*time.Second), "Modem telemetry refresh interval")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", envDuration("AGENT_HEARTBEAT_INTERVAL", 10*time.Second), "HTTP fallback heartbeat interval")
 	fs.BoolVar(&cfg.Verbose, "verbose", envBool("AGENT_VERBOSE", false), "Enable verbose AT serial logging")
+	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print agent version and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -268,17 +271,27 @@ func DefaultAgentID(hostname, machineID string) string {
 
 // MachineID returns a stable hashed host identifier from /etc/machine-id or hostname fallback.
 func MachineID() string {
-	for _, candidate := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
-		if data, err := os.ReadFile(candidate); err == nil {
-			if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
-				sum := sha256.Sum256([]byte("rasp-sms-agent:" + trimmed))
-				return hex.EncodeToString(sum[:16])
-			}
-		}
+	if id := readLinuxMachineID(); id != "" {
+		sum := sha256.Sum256([]byte("rasp-sms-agent:" + id))
+		return hex.EncodeToString(sum[:16])
 	}
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte("rasp-sms-agent-host:" + host))
 	return hex.EncodeToString(sum[:16])
+}
+
+func readLinuxMachineID() string {
+	if data, err := os.ReadFile("/etc/machine-id"); err == nil {
+		if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+			return trimmed
+		}
+	}
+	if data, err := os.ReadFile("/var/lib/dbus/machine-id"); err == nil {
+		if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // LocalIP returns the preferred non-loopback IPv4 address for host diagnostics.

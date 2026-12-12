@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v1.1.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Attest & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid semantic version tag: $tag" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Go 1.27
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go.sum
+
+      - name: Run release preflight checks
+        run: |
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files: $unformatted" >&2
+            exit 1
+          fi
+          go fix -diff ./...
+          go vet ./...
+          go test -race ./...
+
+      - name: Build static Linux binaries & release archives
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+
+          ldflags="-s -w -X github.com/antonatosn/rasp-sms-agent/internal/config.Version=${VERSION}"
+
+          build_target() {
+            local goarch="$1"
+            local goarm="$2"
+            local suffix="$3"
+            local bin_name="rasp-sms-agent-linux-${suffix}"
+            local archive_name="rasp-sms-agent_${TAG}_linux_${suffix}.tar.gz"
+
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
+                go build -trimpath -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
+            else
+              CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+                go build -trimpath -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
+            fi
+
+            local bundle_dir="stage/rasp-sms-agent_${TAG}_linux_${suffix}"
+            rm -rf "$bundle_dir"
+            mkdir -p "${bundle_dir}/deploy"
+            cp "dist/${bin_name}" "${bundle_dir}/rasp-sms-agent"
+            chmod 0755 "${bundle_dir}/rasp-sms-agent"
+            cp install.sh LICENSE README.md "${bundle_dir}/"
+            cp deploy/sms-agent.service "${bundle_dir}/deploy/"
+            tar -C stage -czf "dist/${archive_name}" "rasp-sms-agent_${TAG}_linux_${suffix}"
+          }
+
+          build_target amd64 "" amd64
+          build_target arm64 "" arm64
+          build_target arm "7" armv7
+          build_target arm "6" armv6
+
+          # Smoke-test the native amd64 binary version output.
+          got_ver="$(./dist/rasp-sms-agent-linux-amd64 --version)"
+          echo "Built binary reports: ${got_ver}"
+          [[ "$got_ver" == "rasp-sms-agent ${VERSION}" ]]
+
+      - name: Generate SPDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOM filename and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mv dist/sbom.spdx.json "dist/rasp-sms-agent_${TAG}.spdx.json"
+          (cd dist && sha256sum rasp-sms-agent* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f1fa2603d7314dee9538a5 # v4.2.2
+        with:
+          subject-path: |
+            dist/rasp-sms-agent-linux-*
+            dist/rasp-sms-agent_*.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "RaspSMS Agent ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi

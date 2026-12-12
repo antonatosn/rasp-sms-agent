@@ -31,6 +31,11 @@ func TestParseFlagsAndDeriveEndpoints(t *testing.T) {
 		if cfg.BaudRate != 9600 || len(cfg.DeviceGlobs) != 2 {
 			t.Fatalf("unexpected baud/globs: %d %v", cfg.BaudRate, cfg.DeviceGlobs)
 		}
+
+		verCfg, err := ParseFlags([]string{"--version"})
+		if err != nil || !verCfg.ShowVersion {
+			t.Fatalf("expected --version to set ShowVersion, got %+v err=%v", verCfg, err)
+		}
 	})
 
 	t.Run("env_defaults", func(t *testing.T) {

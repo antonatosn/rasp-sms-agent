@@ -51,8 +51,16 @@ func encodeAddress(number string) ([]byte, error) {
 		}
 	}
 
+	if len(digits) > 20 {
+		return nil, fmt.Errorf("destination number too long (%d digits, max 20)", len(digits))
+	}
+	digitCount, err := checkedByte(len(digits), "destination digit count")
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]byte, 0, 2+(len(digits)+1)/2)
-	out = append(out, byte(len(digits)), tonNPI)
+	out = append(out, digitCount, tonNPI)
 	for i := 0; i < len(digits); i += 2 {
 		lo := digits[i] & 0x0F
 		hi := byte(0x0F)
@@ -80,6 +88,9 @@ func EncodeSubmitPDUs(
 
 	parts, useUnicode := SplitMessage(text, forceUnicode)
 	total := len(parts)
+	if total > 0xFF {
+		return nil, fmt.Errorf("message requires %d SMS parts (max 255)", total)
+	}
 	coding := "Default_No_Compression"
 	dcs := byte(0x00) // GSM 7-bit default alphabet
 	if useUnicode {
@@ -116,7 +127,10 @@ func EncodeSubmitPDUs(
 			ucs2Bytes := EncodeUCS2(partText)
 			udPayload = append(udPayload, udh...)
 			udPayload = append(udPayload, ucs2Bytes...)
-			udl = byte(len(udPayload))
+			udl, err = checkedByte(len(udPayload), "UCS-2 UDL")
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			septets, ok := EncodeGSM7Septets(partText)
 			if !ok {
@@ -126,12 +140,18 @@ func EncodeSubmitPDUs(
 				udhBits := len(udh) * 8
 				fillBits := (7 - (udhBits % 7)) % 7
 				udhSeptets := (udhBits + fillBits) / 7
-				udl = byte(udhSeptets + len(septets))
+				udl, err = checkedByte(udhSeptets+len(septets), "GSM-7 UDL")
+				if err != nil {
+					return nil, err
+				}
 				packed := PackGSM7(septets, fillBits)
 				udPayload = append(udPayload, udh...)
 				udPayload = append(udPayload, packed...)
 			} else {
-				udl = byte(len(septets))
+				udl, err = checkedByte(len(septets), "GSM-7 UDL")
+				if err != nil {
+					return nil, err
+				}
 				udPayload = PackGSM7(septets, 0)
 			}
 		}
@@ -160,4 +180,11 @@ func EncodeSubmitPDUs(
 	}
 
 	return result, nil
+}
+
+func checkedByte(n int, field string) (byte, error) {
+	if n < 0 || n > 0xFF {
+		return 0, fmt.Errorf("%s out of byte range: %d", field, n)
+	}
+	return byte(n), nil
 }

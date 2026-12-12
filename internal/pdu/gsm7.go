@@ -136,9 +136,9 @@ func PackGSM7(septets []byte, fillBits int) []byte {
 		val := uint16(s & 0x7F)
 		byteIdx := bitPos / 8
 		bitOff := bitPos % 8
-		out[byteIdx] |= byte(val << bitOff)
+		out[byteIdx] |= byte((val << bitOff) & 0xFF)
 		if bitOff > 1 && byteIdx+1 < len(out) {
-			out[byteIdx+1] |= byte(val >> (8 - bitOff))
+			out[byteIdx+1] |= byte((val >> (8 - bitOff)) & 0xFF)
 		}
 		bitPos += 7
 	}

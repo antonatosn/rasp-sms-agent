@@ -1,5 +1,13 @@
 # RaspSMS Agent (`rasp-sms-agent`)
 
+[![CI](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/codeql.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/codeql.yml)
+[![Security](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml/badge.svg)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/security.yml)
+[![Release](https://img.shields.io/github/v/release/antonatosn/rasp-sms-agent?sort=semver)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/antonatosn/rasp-sms-agent)](https://github.com/antonatosn/rasp-sms-agent/blob/main/go.mod)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/antonatosn/rasp-sms-agent/badge)](https://scorecard.dev/viewer/?uri=github.com/antonatosn/rasp-sms-agent)
+[![License: MIT](https://img.shields.io/github/license/antonatosn/rasp-sms-agent)](LICENSE)
+
 A lightweight, single-binary Go daemon that connects USB GSM/LTE modems on a Linux host (such as a Raspberry Pi or mini PC) to a central **[RaspSMS](https://github.com/antonatosn/rasp-sms-backend)** server.
 
 The agent runs directly on the machine with the physical modems attached, handles all serial AT communication and 3GPP SMS PDU encoding/decoding locally, and connects **outbound** to your RaspSMS backend over WebSocket (with automatic HTTP fallback). No inbound ports, port forwarding, or VPN are required on the edge host.
@@ -8,23 +16,52 @@ The agent runs directly on the machine with the physical modems attached, handle
 
 ## How It Works
 
-```text
-┌───────────────────────────┐        Outbound WSS / HTTPS        ┌────────────────────────────┐
-│   Linux / Raspberry Pi    │  ───────────────────────────────►  │      RaspSMS Backend       │
-│                           │     Enrollment & Auth (API Key)    │   (Cloud VPS or Local)     │
-│  USB Modems               │     Live Telemetry & Inbound SMS   │                            │
-│   /dev/ttyUSB0 (SIM 1)    │  ◄───────────────────────────────  │  • Web UI & REST API       │
-│   /dev/ttyUSB1 (SIM 2)    │     Send SMS / USSD / Raw AT /     │  • PostgreSQL Storage      │
-│   /dev/ttyACM0 (SIM 3)    │     SIM Flush / Reset Commands     │  • Event ACKs              │
-│                           │                                    └────────────────────────────┘
-│  [ rasp-sms-agent ]       │
-└───────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph Edge["Edge Host (Raspberry Pi / Linux)"]
+        M1["USB Modem 1 (/dev/ttyUSB0)"]
+        M2["USB Modem 2 (/dev/ttyUSB1)"]
+        M3["USB Modem 3 (/dev/ttyACM0)"]
+        Agent["rasp-sms-agent (AT / PDU / Hotplug / SIM Queue)"]
+        M1 <-->|"Serial AT + flock"| Agent
+        M2 <-->|"Serial AT + flock"| Agent
+        M3 <-->|"Serial AT + flock"| Agent
+    end
+
+    subgraph Server["RaspSMS Backend (Cloud or Local)"]
+        API["REST & WebSocket API (/api/agents/*)"]
+        DB[("PostgreSQL")]
+        UI["RaspSMS Web Console"]
+        API <--> DB
+        UI <--> API
+    end
+
+    Agent -->|"Outbound WSS / HTTPS (Telemetry, SMS, Delivery Reports)"| API
+    API -->|"Commands (Send SMS, USSD, Raw AT, Flush, Reset)"| Agent
 ```
 
 1. **Enrollment**: On first startup, the agent registers with the RaspSMS server using a short-lived enrollment token (`agt_enroll_...`), receives a dedicated agent API key (`agt_...`), and saves it to `/var/lib/rasp-sms-agent/credentials.json` (`0600`). Subsequent restarts authenticate automatically without the token.
 2. **Modem Discovery & Hotplug**: The agent continuously scans serial ports matching `--device-globs` (`/dev/ttyUSB*`, `/dev/ttyACM*`), reads USB metadata from `/sys/class/tty`, acquires an exclusive file lock (`flock`) on each port, auto-detects the baud rate, and identifies every modem by its SIM `IMSI` (falling back to `IMEI` if no SIM is ready). Multi-interface USB modems that expose several `/dev/ttyUSB*` ports are automatically deduplicated.
 3. **Reliable SMS Delivery (SIM-Backed Durability)**: Incoming SMS messages and carrier delivery reports stay stored on the SIM card until the central server confirms database persistence with an `event_ack`. Only after acknowledgment does the agent delete the SIM slot (`AT+CMGD`), preventing message loss during internet outages or reboots.
 4. **Resilient Outbound Transport**: Maintains an outbound WebSocket connection (`/api/agents/ws`) with exponential reconnect backoff. If WebSockets are blocked by a proxy or firewall, the agent automatically falls back to HTTP heartbeats (`/api/agents/heartbeat`) and event uploads (`/api/agents/events`).
+
+### Zero-Loss Inbound SMS Flow
+
+```mermaid
+sequenceDiagram
+    participant SIM as USB Modem / SIM Storage
+    participant Agent as rasp-sms-agent
+    participant Server as RaspSMS Backend
+
+    SIM-->>Agent: +CMTI alert (or periodic AT+CMGL=4 poll)
+    Agent->>SIM: AT+CMGL=4 (read PDU slots)
+    SIM-->>Agent: Raw SMS-DELIVER PDUs
+    Agent->>Agent: Decode GSM-7 / UCS-2 & reassemble multipart UDH
+    Agent->>Server: sms_received (deterministic event_id)
+    Server->>Server: Persist message to PostgreSQL
+    Server-->>Agent: event_ack (ok: true)
+    Agent->>SIM: AT+CMGD=<slot> (delete only after ACK)
+```
 
 ---
 
@@ -34,14 +71,14 @@ The agent runs directly on the machine with the physical modems attached, handle
 - **Live RF & SIM Telemetry**: Reports signal strength (`CSQ` / dBm / %), network registration status, operator name, `IMSI`, `IMEI`, `ICCID`, `MSISDN`, and SIM storage usage.
 - **Remote Modem Control**: Execute outbound SMS, interactive USSD (`AT+CUSD`), diagnostic raw AT commands, SIM storage flush (`AT+CMGD`), soft/hard modem resets (`ATZ` / `AT+CFUN=1,1`), and manual USB hotplug rescans from the central server.
 - **Incoming Call Handling**: Captures caller ID (`+CLIP`) on incoming voice rings, reports the call event to the server, and automatically hangs up (`ATH`) so the modem stays free for SMS traffic.
-- **Zero Runtime Dependencies**: Compiles to a single static binary (`CGO_ENABLED=0`) for Linux `amd64`, `arm64`, and `armv7`.
+- **Zero Runtime Dependencies**: Compiles to a single static binary (`CGO_ENABLED=0`) for Linux `amd64`, `arm64`, `armv7`, and `armv6`.
 
 ---
 
 ## Supported Hardware & Platforms
 
 - **Modems**: Standard AT-command GSM / 3G / 4G USB serial modems exposing `/dev/ttyUSB*` or `/dev/ttyACM*` (for example SIM800C/SIM800L USB dongles, Quectel EC25/EG25, Huawei serial-mode sticks, and Wavecom modems).
-- **Edge Hosts**: Linux on `arm64` (Raspberry Pi 3/4/5 64-bit OS), `armv7` (Raspberry Pi 32-bit OS), or `amd64` (x86_64 servers and mini PCs).
+- **Edge Hosts**: Linux on `arm64` (Raspberry Pi 3/4/5 64-bit OS), `armv7` (Raspberry Pi 32-bit OS), `armv6` (Raspberry Pi Zero / Pi 1), or `amd64` (x86_64 servers and mini PCs).
 
 ---
 
@@ -52,7 +89,33 @@ The agent runs directly on the machine with the physical modems attached, handle
 - A running **[RaspSMS Backend](https://github.com/antonatosn/rasp-sms-backend)** reachable over HTTP(S) from the host running this agent.
 - An **enrollment token** (`agt_enroll_...`) created in the RaspSMS web console under **System → Go Agents → Enroll agent** (or via the backend enrollment API).
 
-### Option 1: Install as a `systemd` Service (Recommended for Linux / Raspberry Pi)
+### Option 1: Install from a Prebuilt Release (Fastest)
+
+Download the archive for your architecture from **[GitHub Releases](https://github.com/antonatosn/rasp-sms-agent/releases/latest)** (`linux_arm64`, `linux_armv7`, `linux_armv6`, or `linux_amd64`), verify its checksum and SLSA build provenance, and run the bundled installer:
+
+```bash
+# Example for 64-bit Raspberry Pi / ARM64 Linux (replace v1.1.0 with the latest release tag)
+VERSION="v1.1.0"
+ARCH="arm64"
+
+curl -fsSLO "https://github.com/antonatosn/rasp-sms-agent/releases/download/${VERSION}/rasp-sms-agent_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/antonatosn/rasp-sms-agent/releases/download/${VERSION}/SHA256SUMS.txt"
+
+sha256sum --ignore-missing -c SHA256SUMS.txt
+# Optional: verify signed GitHub SLSA build provenance attestation
+gh attestation verify "rasp-sms-agent_${VERSION}_linux_${ARCH}.tar.gz" -R antonatosn/rasp-sms-agent
+
+tar -xzf "rasp-sms-agent_${VERSION}_linux_${ARCH}.tar.gz"
+cd "rasp-sms-agent_${VERSION}_linux_${ARCH}"
+
+sudo ./install.sh \
+  --agent-binary=./rasp-sms-agent \
+  --server=https://sms.example.com \
+  --enroll-token=agt_enroll_xxxxxxxxxxxxxxxx \
+  --label="Office Raspberry Pi"
+```
+
+### Option 2: Build & Install from Source (`systemd`)
 
 Clone the repository on the machine with the USB modems attached and run the installer:
 
@@ -79,7 +142,7 @@ sudo systemctl status sms-agent.service
 journalctl -u sms-agent.service -f
 ```
 
-### Option 2: Build and Run Directly
+### Option 3: Build & Run Directly (Manual / Cross-Compile)
 
 Requires **Go 1.27+**.
 
@@ -92,22 +155,16 @@ go build -trimpath -ldflags="-s -w" -o rasp-sms-agent ./cmd/rasp-sms-agent
   --state-dir ./state
 ```
 
-> **Note:** Running without `systemd` requires your user to have read/write permission on `/dev/ttyUSB*` / `/dev/ttyACM*` (typically by belonging to the `dialout` group on Debian/Ubuntu/Raspberry Pi OS).
-
-### Option 3: Cross-Compile Static Binaries
-
-Build on any workstation and copy the resulting single binary to your edge device (or pass it to `./install.sh --agent-binary=...`):
+Cross-compile static binaries from any OS:
 
 ```bash
-# Raspberry Pi 3/4/5 (64-bit) / ARM64 Linux
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-arm64 ./cmd/rasp-sms-agent
-
-# Raspberry Pi (32-bit ARMv7)
-CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-armv7 ./cmd/rasp-sms-agent
-
-# Standard x86_64 Linux
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-amd64 ./cmd/rasp-sms-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-linux-arm64 ./cmd/rasp-sms-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-linux-armv7 ./cmd/rasp-sms-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-linux-armv6 ./cmd/rasp-sms-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o rasp-sms-agent-linux-amd64 ./cmd/rasp-sms-agent
 ```
+
+> **Note:** Running without `systemd` requires your user to have read/write permission on `/dev/ttyUSB*` / `/dev/ttyACM*` (typically by belonging to the `dialout` group on Debian/Ubuntu/Raspberry Pi OS).
 
 ---
 
@@ -132,6 +189,7 @@ Every setting can be passed as a CLI flag or set via an environment variable (su
 | `--heartbeat-interval` | `AGENT_HEARTBEAT_INTERVAL` | `10s` | Heartbeat interval when operating in HTTP fallback mode |
 | `--tls-insecure` | `AGENT_TLS_INSECURE` | `false` | Skip TLS certificate verification (development/self-signed certs only) |
 | `--verbose` | `AGENT_VERBOSE` | `false` | Enable debug logging and verbose AT serial command traces |
+| `--version` | — | `false` | Print the agent version and exit |
 
 ### Re-Enrolling an Agent
 
@@ -157,7 +215,8 @@ sudo systemctl restart sms-agent.service
 │   ├── modem/            # AT command framing, URC parsing, per-modem worker & hotplug manager
 │   └── transport/        # Enrollment, WebSocket session, HTTP fallback, ACK correlation
 ├── deploy/               # Hardened systemd service unit (sms-agent.service)
-└── install.sh            # Standalone Linux / Raspberry Pi installer script
+├── install.sh            # Standalone Linux / Raspberry Pi installer script
+└── SECURITY.md           # Vulnerability reporting & release provenance verification
 ```
 
 ---
@@ -178,6 +237,14 @@ go test -v -race -cover ./...
 # PDU encoder/decoder benchmarks
 go test -run='^$' -bench=. ./internal/pdu
 ```
+
+---
+
+## Security
+
+- Automated **CodeQL** (`go` + `actions`), **govulncheck**, **gosec**, **Dependency Review**, **OpenSSF Scorecard**, **Dependabot** security/version updates, and **Secret Scanning** with push protection run continuously.
+- Every release publishes `SHA256SUMS.txt`, an SPDX SBOM (`.spdx.json`), and signed **GitHub SLSA Build Provenance** attestations.
+- See [SECURITY.md](SECURITY.md) for private vulnerability reporting and artifact verification steps.
 
 ---
 

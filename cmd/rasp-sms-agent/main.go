@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -28,6 +29,10 @@ func run(args []string) int {
 	if err != nil {
 		slog.Error("flag parse error", "err", err)
 		return 2
+	}
+	if cfg.ShowVersion {
+		fmt.Printf("rasp-sms-agent %s\n", config.Version)
+		return 0
 	}
 
 	level := slog.LevelInfo

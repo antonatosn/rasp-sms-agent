@@ -92,7 +92,7 @@ func NewClient(
 
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: cfg.TLSInsecure, //nolint:gosec // Explicit opt-in dev flag.
+		InsecureSkipVerify: cfg.TLSInsecure, // #nosec G402 -- Explicit opt-in dev flag (--tls-insecure) for self-signed servers.
 	}
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	baseTransport.TLSClientConfig = tlsCfg
