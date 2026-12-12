@@ -113,7 +113,7 @@ sequenceDiagram
 **Debian / Ubuntu / Raspberry Pi OS (`.deb`):**
 
 ```bash
-VERSION="1.1.0"
+VERSION="1.2.0"
 DEB_ARCH="arm64" # amd64, arm64, armhf (Pi 32-bit), or armel (Pi Zero/1)
 
 curl -fsSLO "https://github.com/antonatosn/rasp-sms-agent/releases/download/v${VERSION}/rasp-sms-agent_${VERSION}_${DEB_ARCH}.deb"
@@ -129,8 +129,8 @@ sudo systemctl restart sms-agent.service
 Download the archive for your architecture from **[GitHub Releases](https://github.com/antonatosn/rasp-sms-agent/releases/latest)** (`linux_arm64`, `linux_armv7`, `linux_armv6`, or `linux_amd64`), verify its checksum and SLSA build provenance, and run the bundled installer:
 
 ```bash
-# Example for 64-bit Raspberry Pi / ARM64 Linux (replace v1.1.0 with the latest release tag)
-VERSION="v1.1.0"
+# Example for 64-bit Raspberry Pi / ARM64 Linux (replace v1.2.0 with the latest release tag)
+VERSION="v1.2.0"
 ARCH="arm64"
 
 curl -fsSLO "https://github.com/antonatosn/rasp-sms-agent/releases/download/${VERSION}/rasp-sms-agent_${VERSION}_linux_${ARCH}.tar.gz"

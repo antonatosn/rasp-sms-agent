@@ -24,7 +24,7 @@ import (
 // Build metadata reported by --version, enrollment, and heartbeats.
 // Production release builds override these via -ldflags "-X ...".
 var (
-	Version   = "1.1.0"
+	Version   = "1.2.0"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
