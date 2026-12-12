@@ -38,9 +38,11 @@ jobs:
       - name: Run govulncheck (SARIF)
         run: |
           set +e
-          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -format sarif ./... > govulncheck.sarif
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -format sarif ./... > govulncheck.raw.sarif
           status=$?
           set -e
+          jq '.runs |= map(if .results then .results |= map(if .stacks then .stacks |= unique else . end) else . end)' \
+            govulncheck.raw.sarif > govulncheck.sarif
           echo "govulncheck_exit=$status" >> "$GITHUB_OUTPUT"
         id: vuln
 
