@@ -252,3 +252,13 @@ func BenchmarkDecodePDU(b *testing.B) {
 		}
 	}
 }
+
+func FuzzDecodePDU(f *testing.F) {
+	f.Add("00062A0C91039621436587622121110000806221211100508000")
+	f.Add("00040C9103962143658700006221210155008005E8329BFD06")
+	f.Add("")
+	f.Add("FFFF")
+	f.Fuzz(func(_ *testing.T, rawHex string) {
+		_, _ = DecodePDU(rawHex)
+	})
+}
