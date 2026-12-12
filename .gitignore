@@ -1,0 +1,21 @@
+# Build outputs
+/rasp-sms-agent
+/rasp-sms-agent-*
+/dist/
+/bin/
+*.exe
+*.out
+coverage.out
+coverage.html
+
+# Local runtime state & secrets
+credentials.json
+*.env
+.env*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

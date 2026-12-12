@@ -1,0 +1,23 @@
+[Unit]
+Description=RaspSMS Go Modem Agent (Decoupled Serial/AT GSM Worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smsagent
+Group=dialout
+SupplementaryGroups=dialout
+StateDirectory=rasp-sms-agent
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/sms-agent/env
+ExecStart=/usr/local/bin/rasp-sms-agent --state-dir /var/lib/rasp-sms-agent
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/rasp-sms-agent
+
+[Install]
+WantedBy=multi-user.target
