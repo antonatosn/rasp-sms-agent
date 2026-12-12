@@ -448,7 +448,7 @@ func TestRegistrationModesErrorsAndHTTPFallbackWindow(t *testing.T) {
 			t.Fatal("timed out waiting for reconnect hook in HTTP fallback")
 		}
 
-		// Also verify failAllAckWaiters unblocks pending waiters.
+		// Also verify failAllAckWaiters unblocks pending waiters and Stats/SendAsync bounded behavior.
 		waiter := make(chan EventAck, 1)
 		c.ackMu.Lock()
 		c.ackWaiters["evt_pending"] = waiter
@@ -458,6 +458,16 @@ func TestRegistrationModesErrorsAndHTTPFallbackWindow(t *testing.T) {
 		if ack.OK || ack.Error != "disconnected" {
 			t.Fatalf("unexpected failed ack: %+v", ack)
 		}
+		if st := c.Stats(); !st.Connected {
+			t.Fatalf("expected Connected=true during HTTP fallback, got %+v", st)
+		}
+		// Ephemeral AT logs are skipped when offline and bounded dispatcher accepts events without blocking.
+		c.SendAsync(ATLogEvent{Type: "at_log", Line: "trace"})
+		c.asyncRunning.Store(true)
+		for range 140 {
+			c.SendAsync(PingEvent{Type: "ping"})
+		}
+		c.asyncRunning.Store(false)
 
 		cancel()
 		wg.Wait()

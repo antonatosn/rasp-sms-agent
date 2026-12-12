@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -40,6 +41,15 @@ type InventoryProvider func() []ModemSnapshot
 // ReconnectHook is invoked whenever the agent establishes or re-establishes server connectivity.
 type ReconnectHook func()
 
+// ClientStats reports live transport connectivity and event counters.
+type ClientStats struct {
+	Connected    bool
+	WSReconnects uint64
+	EventsSent   uint64
+	EventsFailed uint64
+	UptimeSec    int64
+}
+
 // Client manages enrollment registration, outbound WebSocket connectivity, automatic HTTP fallback,
 // command dispatch, and ACK-correlated event delivery.
 type Client struct {
@@ -52,6 +62,13 @@ type Client struct {
 	startedAt  time.Time
 	logger     *slog.Logger
 
+	hostname  string
+	machineID string
+
+	ipMu        sync.Mutex
+	cachedIP    string
+	ipExpiresAt time.Time
+
 	inventoryFn InventoryProvider
 	cmdExec     CommandExecutor
 	onReconnect ReconnectHook
@@ -63,6 +80,14 @@ type Client struct {
 
 	ackMu      sync.Mutex
 	ackWaiters map[string]chan EventAck
+
+	asyncCh      chan any
+	asyncRunning atomic.Bool
+
+	connected    atomic.Bool
+	wsReconnects atomic.Uint64
+	eventsSent   atomic.Uint64
+	eventsFailed atomic.Uint64
 }
 
 // NewClient initializes a transport Client from cfg and optional loaded credentials.
@@ -96,6 +121,9 @@ func NewClient(
 	}
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	baseTransport.TLSClientConfig = tlsCfg
+	baseTransport.MaxIdleConnsPerHost = 4
+	baseTransport.IdleConnTimeout = 90 * time.Second
+	baseTransport.ForceAttemptHTTP2 = true
 
 	httpClient := &http.Client{
 		Timeout:   20 * time.Second,
@@ -105,8 +133,10 @@ func NewClient(
 		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: 12 * time.Second,
 		TLSClientConfig:  tlsCfg,
+		WriteBufferPool:  &sync.Pool{},
 	}
 
+	host, _ := os.Hostname()
 	return &Client{
 		cfg:         cfg,
 		creds:       creds,
@@ -116,32 +146,58 @@ func NewClient(
 		dialer:      dialer,
 		startedAt:   time.Now(),
 		logger:      slog.Default().With("component", "transport"),
+		hostname:    host,
+		machineID:   config.MachineID(),
 		inventoryFn: inventoryFn,
 		cmdExec:     cmdExec,
 		onReconnect: onReconnect,
 		ackWaiters:  make(map[string]chan EventAck),
+		asyncCh:     make(chan any, 128),
 	}, nil
 }
 
+// Stats returns live connectivity and event delivery counters for observability endpoints.
+func (c *Client) Stats() ClientStats {
+	return ClientStats{
+		Connected:    c.connected.Load(),
+		WSReconnects: c.wsReconnects.Load(),
+		EventsSent:   c.eventsSent.Load(),
+		EventsFailed: c.eventsFailed.Load(),
+		UptimeSec:    int64(time.Since(c.startedAt).Seconds()),
+	}
+}
+
+func (c *Client) cachedLocalIP() string {
+	now := time.Now()
+	c.ipMu.Lock()
+	defer c.ipMu.Unlock()
+	if c.cachedIP != "" && now.Before(c.ipExpiresAt) {
+		return c.cachedIP
+	}
+	c.cachedIP = config.LocalIP()
+	c.ipExpiresAt = now.Add(60 * time.Second)
+	return c.cachedIP
+}
+
 // HostInfo builds current host metadata for register/hello/inventory frames.
+// Immutable fields (hostname, machine_id) are computed once; local_ip is TTL-cached.
 func (c *Client) HostInfo() HostInfo {
-	host, _ := os.Hostname()
 	agentID := c.cfg.AgentID
 	if c.creds != nil && c.creds.AgentID != "" {
 		agentID = c.creds.AgentID
 	}
 	if agentID == "" {
-		agentID = config.DefaultAgentID(host, config.MachineID())
+		agentID = config.DefaultAgentID(c.hostname, c.machineID)
 	}
 	return HostInfo{
 		AgentID:      agentID,
 		Label:        c.cfg.Label,
-		Hostname:     host,
-		MachineID:    config.MachineID(),
+		Hostname:     c.hostname,
+		MachineID:    c.machineID,
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
 		AgentVersion: config.Version,
-		LocalIP:      config.LocalIP(),
+		LocalIP:      c.cachedLocalIP(),
 		UptimeSec:    int64(time.Since(c.startedAt).Seconds()),
 	}
 }
@@ -232,6 +288,16 @@ func (c *Client) EnsureRegistered(ctx context.Context) (*config.Credentials, err
 
 // Run maintains the outbound WebSocket connection with exponential backoff and automatic HTTP fallback.
 func (c *Client) Run(ctx context.Context) {
+	var asyncWG sync.WaitGroup
+	c.asyncRunning.Store(true)
+	asyncWG.Go(func() {
+		c.runAsyncDispatcher(ctx)
+	})
+	defer func() {
+		c.asyncRunning.Store(false)
+		asyncWG.Wait()
+	}()
+
 	wsFailures := 0
 	backoff := time.Second
 
@@ -254,6 +320,7 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		if err != nil {
 			wsFailures++
+			c.wsReconnects.Add(1)
 			c.logger.Warn("WebSocket session ended", "err", err, "retry_in", backoff)
 		} else {
 			wsFailures = 0
@@ -271,6 +338,19 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
+func (c *Client) runAsyncDispatcher(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case payload := <-c.asyncCh:
+			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _ = c.postHTTPEvent(reqCtx, payload)
+			cancel()
+		}
+	}
+}
+
 func (c *Client) authHeaders() http.Header {
 	h := make(http.Header, 2)
 	if c.creds != nil {
@@ -284,21 +364,27 @@ func (c *Client) runWebSocketSession(ctx context.Context) error {
 	conn, resp, err := c.dialer.DialContext(ctx, c.wsURL, c.authHeaders())
 	if err != nil {
 		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return fmt.Errorf("ws dial HTTP %d: %w", resp.StatusCode, err)
 		}
 		return fmt.Errorf("ws dial: %w", err)
 	}
+	conn.SetReadLimit(1 << 20)
 
 	c.connMu.Lock()
 	c.wsConn = conn
 	c.useHTTP = false
 	c.connMu.Unlock()
+	c.connected.Store(true)
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	var sessWG sync.WaitGroup
 
 	defer func() {
 		sessCancel()
+		c.connected.Store(false)
 		c.connMu.Lock()
 		if c.wsConn == conn {
 			c.wsConn = nil
@@ -414,6 +500,13 @@ func (c *Client) runHTTPFallbackWindow(ctx context.Context, window time.Duration
 	c.connMu.Lock()
 	c.useHTTP = true
 	c.connMu.Unlock()
+	c.connected.Store(true)
+	defer func() {
+		c.connected.Store(false)
+		c.connMu.Lock()
+		c.useHTTP = false
+		c.connMu.Unlock()
+	}()
 
 	c.logger.Info("switching to HTTP fallback", "endpoint", c.httpBase+"/heartbeat", "window", window)
 	var fallbackWG sync.WaitGroup
@@ -522,7 +615,7 @@ func (c *Client) writeWSJSON(conn *websocket.Conn, v any) error {
 	return conn.WriteMessage(websocket.TextMessage, raw)
 }
 
-// SendAsync sends an event over the active WebSocket or HTTP /events fallback without blocking on ACK.
+// SendAsync sends an event over the active WebSocket or bounded HTTP /events fallback without blocking on ACK.
 func (c *Client) SendAsync(payload any) {
 	c.connMu.Lock()
 	conn := c.wsConn
@@ -531,16 +624,39 @@ func (c *Client) SendAsync(payload any) {
 
 	if conn != nil {
 		if err := c.writeWSJSON(conn, payload); err == nil {
+			c.eventsSent.Add(1)
 			return
 		}
+		c.eventsFailed.Add(1)
 	}
-	if useHTTP || conn == nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_, _ = c.postHTTPEvent(ctx, payload)
-		}()
+	// Ephemeral AT trace logs are never worth queueing over HTTP when offline.
+	if _, isATLog := payload.(ATLogEvent); isATLog && !useHTTP {
+		return
 	}
+	if !useHTTP && conn == nil {
+		return
+	}
+	if c.asyncRunning.Load() {
+		select {
+		case c.asyncCh <- payload:
+		default:
+			// Drop oldest queued async event to remain strictly bounded.
+			select {
+			case <-c.asyncCh:
+			default:
+			}
+			select {
+			case c.asyncCh <- payload:
+			default:
+			}
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = c.postHTTPEvent(ctx, payload)
+	}()
 }
 
 // SendEventWaitACK sends an event (sms_received or delivery_report) and waits until the server
@@ -563,12 +679,19 @@ func (c *Client) SendEventWaitACK(ctx context.Context, eventID string, payload a
 		}()
 
 		if err := c.writeWSJSON(conn, payload); err != nil {
+			c.eventsFailed.Add(1)
 			return EventAck{}, err
 		}
 		select {
 		case <-ctx.Done():
+			c.eventsFailed.Add(1)
 			return EventAck{}, ctx.Err()
 		case ack := <-ch:
+			if ack.OK {
+				c.eventsSent.Add(1)
+			} else {
+				c.eventsFailed.Add(1)
+			}
 			return ack, nil
 		}
 	}
@@ -607,8 +730,10 @@ func (c *Client) postHTTPEvent(ctx context.Context, payload any) (EventAck, erro
 	var ack EventAck
 	_ = json.Unmarshal(body, &ack)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		c.eventsFailed.Add(1)
 		return ack, fmt.Errorf("HTTP /events status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	c.eventsSent.Add(1)
 	return ack, nil
 }
 

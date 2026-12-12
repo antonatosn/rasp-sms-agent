@@ -15,14 +15,25 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Version is the semantic version reported by rasp-sms-agent during enrollment
-// and heartbeats. Release builds override it via -ldflags "-X ...config.Version=...".
-var Version = "1.1.0"
+// Build metadata reported by --version, enrollment, and heartbeats.
+// Production release builds override these via -ldflags "-X ...".
+var (
+	Version   = "1.1.0"
+	Commit    = "dev"
+	BuildDate = "unknown"
+)
+
+// BuildInfoString returns a single-line human-readable version banner.
+func BuildInfoString() string {
+	return fmt.Sprintf("rasp-sms-agent %s (commit=%s, built=%s, %s/%s)",
+		Version, Commit, BuildDate, runtime.GOOS, runtime.GOARCH)
+}
 
 var (
 	// ErrMissingServerURL is returned when no server URL is configured via flag, env, or credentials.
@@ -45,8 +56,12 @@ type Config struct {
 	TLSInsecure       bool
 	ScanInterval      time.Duration
 	PollInterval      time.Duration
+	IdlePollInterval  time.Duration
 	TelemetryInterval time.Duration
 	HeartbeatInterval time.Duration
+	LogFormat         string
+	MetricsAddr       string
+	EnablePprof       bool
 	Verbose           bool
 	ShowVersion       bool
 }
@@ -104,8 +119,8 @@ func envDuration(key string, def time.Duration) time.Duration {
 func ParseFlags(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("rasp-sms-agent", flag.ContinueOnError)
 
-	defaultStateDir := envOrDefault("AGENT_STATE_DIR", "/var/lib/rasp-sms-agent")
-	defaultGlobs := envOrDefault("AGENT_DEVICE_GLOBS", "/dev/ttyUSB*,/dev/ttyACM*")
+	defaultStateDir := envOrDefault("AGENT_STATE_DIR", DefaultStateDir())
+	defaultGlobs := envOrDefault("AGENT_DEVICE_GLOBS", DefaultDeviceGlobsCSV())
 
 	cfg := &Config{}
 	var globsCSV string
@@ -121,9 +136,13 @@ func ParseFlags(args []string) (*Config, error) {
 	fs.StringVar(&cfg.SIMPIN, "sim-pin", envOrDefault("AGENT_SIM_PIN", ""), "Optional SIM PIN code to unlock PIN-protected SIMs")
 	fs.BoolVar(&cfg.TLSInsecure, "tls-insecure", envBool("AGENT_TLS_INSECURE", false), "Skip TLS certificate verification (dev only)")
 	fs.DurationVar(&cfg.ScanInterval, "scan-interval", envDuration("AGENT_SCAN_INTERVAL", 3*time.Second), "Serial device hotplug scan interval")
-	fs.DurationVar(&cfg.PollInterval, "poll-interval", envDuration("AGENT_POLL_INTERVAL", 2*time.Second), "SIM SMS storage polling interval")
+	fs.DurationVar(&cfg.PollInterval, "poll-interval", envDuration("AGENT_POLL_INTERVAL", 2*time.Second), "Active SIM SMS polling interval when pending messages exist")
+	fs.DurationVar(&cfg.IdlePollInterval, "idle-poll-interval", envDuration("AGENT_IDLE_POLL_INTERVAL", 15*time.Second), "Idle SIM SMS safety-net polling interval (+CMTI still wakes immediately)")
 	fs.DurationVar(&cfg.TelemetryInterval, "telemetry-interval", envDuration("AGENT_TELEMETRY_INTERVAL", 15*time.Second), "Modem telemetry refresh interval")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", envDuration("AGENT_HEARTBEAT_INTERVAL", 10*time.Second), "HTTP fallback heartbeat interval")
+	fs.StringVar(&cfg.LogFormat, "log-format", envOrDefault("AGENT_LOG_FORMAT", "text"), "Log output format: text or json")
+	fs.StringVar(&cfg.MetricsAddr, "metrics-addr", envOrDefault("AGENT_METRICS_ADDR", ""), "Optional HTTP bind address for /healthz, /readyz, and /metrics (e.g. 127.0.0.1:9108)")
+	fs.BoolVar(&cfg.EnablePprof, "pprof", envBool("AGENT_PPROF", false), "Expose /debug/pprof on --metrics-addr (for profiling and PGO)")
 	fs.BoolVar(&cfg.Verbose, "verbose", envBool("AGENT_VERBOSE", false), "Enable verbose AT serial logging")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print agent version and exit")
 
@@ -137,15 +156,40 @@ func ParseFlags(args []string) (*Config, error) {
 		}
 	}
 	if len(cfg.DeviceGlobs) == 0 {
-		cfg.DeviceGlobs = []string{"/dev/ttyUSB*", "/dev/ttyACM*"}
+		for part := range strings.SplitSeq(DefaultDeviceGlobsCSV(), ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.DeviceGlobs = append(cfg.DeviceGlobs, p)
+			}
+		}
 	}
 
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	cfg.EnrollToken = strings.TrimSpace(cfg.EnrollToken)
 	cfg.AgentID = SanitizeAgentID(cfg.AgentID)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.LogFormat = strings.ToLower(strings.TrimSpace(cfg.LogFormat))
+	cfg.MetricsAddr = strings.TrimSpace(cfg.MetricsAddr)
 
 	return cfg, nil
+}
+
+// DefaultStateDir returns the OS-appropriate default directory for persisted credentials.
+func DefaultStateDir() string {
+	if runtime.GOOS == "windows" {
+		if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+			return filepath.Join(pd, "rasp-sms-agent")
+		}
+		return filepath.Join(".", "state")
+	}
+	return "/var/lib/rasp-sms-agent"
+}
+
+// DefaultDeviceGlobsCSV returns the OS-appropriate default serial port patterns.
+func DefaultDeviceGlobsCSV() string {
+	if runtime.GOOS == "windows" {
+		return "COM*"
+	}
+	return "/dev/ttyUSB*,/dev/ttyACM*"
 }
 
 // CredentialsPath returns the path to the persisted credentials.json file.

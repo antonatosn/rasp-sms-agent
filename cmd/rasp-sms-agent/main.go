@@ -1,6 +1,6 @@
 // Command rasp-sms-agent runs the standalone Go GSM/SIM800 modem daemon,
-// discovering local USB serial modems natively without udev or libGammu and
-// bridging them to a central RaspSMS server over WebSocket/HTTP.
+// discovering local USB serial modems natively and bridging them to a central
+// RaspSMS server over WebSocket/HTTP.
 package main
 
 import (
@@ -13,10 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/antonatosn/rasp-sms-agent/internal/admin"
 	"github.com/antonatosn/rasp-sms-agent/internal/config"
 	"github.com/antonatosn/rasp-sms-agent/internal/discovery"
 	"github.com/antonatosn/rasp-sms-agent/internal/modem"
 	"github.com/antonatosn/rasp-sms-agent/internal/serial"
+	"github.com/antonatosn/rasp-sms-agent/internal/systemd"
 	"github.com/antonatosn/rasp-sms-agent/internal/transport"
 )
 
@@ -26,6 +28,18 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:]))
 }
 
+func newLogger(format string, verbose bool) *slog.Logger {
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
 func run(ctx context.Context, args []string) int {
 	cfg, err := config.ParseFlags(args)
 	if err != nil {
@@ -33,15 +47,11 @@ func run(ctx context.Context, args []string) int {
 		return 2
 	}
 	if cfg.ShowVersion {
-		fmt.Printf("rasp-sms-agent %s\n", config.Version)
+		fmt.Println(config.BuildInfoString())
 		return 0
 	}
 
-	level := slog.LevelInfo
-	if cfg.Verbose {
-		level = slog.LevelDebug
-	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	logger := newLogger(cfg.LogFormat, cfg.Verbose)
 	slog.SetDefault(logger)
 
 	creds, err := config.LoadCredentials(cfg.CredentialsPath())
@@ -65,6 +75,7 @@ func run(ctx context.Context, args []string) int {
 		SIMPIN:            cfg.SIMPIN,
 		ScanInterval:      cfg.ScanInterval,
 		PollInterval:      cfg.PollInterval,
+		IdlePollInterval:  cfg.IdlePollInterval,
 		TelemetryInterval: cfg.TelemetryInterval,
 		Verbose:           cfg.Verbose,
 	})
@@ -82,7 +93,7 @@ func run(ctx context.Context, args []string) int {
 	}
 	mgr.SetSink(client)
 
-	// Retry initial enrollment with a clean timer if the cloud server is starting up.
+	// Retry initial enrollment with a clean timer if the server is starting up.
 	for {
 		regCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		_, regErr := client.EnsureRegistered(regCtx)
@@ -105,15 +116,36 @@ func run(ctx context.Context, args []string) int {
 
 	logger.Info("starting rasp-sms-agent",
 		"version", config.Version,
+		"commit", config.Commit,
 		"server", cfg.ServerURL,
 		"globs", cfg.DeviceGlobs,
 	)
 
+	if err := systemd.NotifyReady(); err != nil {
+		logger.Debug("systemd ready notify failed", "err", err)
+	}
+
 	var wg sync.WaitGroup
 	wg.Go(func() { mgr.Run(ctx) })
 	wg.Go(func() { client.Run(ctx) })
+	wg.Go(func() { systemd.StartWatchdog(ctx) })
+
+	if cfg.MetricsAddr != "" {
+		provider := admin.StatusProvider{
+			TransportStats: client.Stats,
+			ModemStats:     mgr.Stats,
+			Snapshots:      mgr.Snapshots,
+		}
+		wg.Go(func() {
+			if err := admin.ListenAndServe(ctx, cfg.MetricsAddr, provider, cfg.EnablePprof, logger.With("component", "admin")); err != nil {
+				logger.Warn("admin HTTP server exited with error", "err", err)
+			}
+		})
+	}
+
 	wg.Wait()
 
+	_ = systemd.NotifyStopping()
 	mgr.StopAll()
 	logger.Info("shutdown complete")
 	return 0

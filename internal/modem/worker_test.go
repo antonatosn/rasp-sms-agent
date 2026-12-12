@@ -390,9 +390,12 @@ func TestManagerHotplugAndMultiInterfaceDedup(t *testing.T) {
 		t.Fatalf("expected not attached error, got: %+v", r)
 	}
 
-	// SetSink & WakeAll & Manager.Run cancellation.
+	// SetSink, WakeAll, Stats, and Manager.Run cancellation.
 	mgr.SetSink(sink)
 	mgr.WakeAll()
+	if st := mgr.Stats(); st.Attached != 1 || st.Ready != 1 || st.SMSSent < 1 {
+		t.Fatalf("unexpected Manager.Stats: %+v", st)
+	}
 
 	// Unplug p0 -> ScanOnce should cleanly detach modem.
 	_ = os.Remove(p0)

@@ -32,6 +32,7 @@ type Manager struct {
 	simPIN            string
 	scanInterval      time.Duration
 	pollInterval      time.Duration
+	idlePollInterval  time.Duration
 	telemetryInterval time.Duration
 	verbose           bool
 
@@ -39,8 +40,18 @@ type Manager struct {
 	byPort      map[string]*Worker
 	byKey       map[string]*Worker
 	portKey     map[string]string
-	ignoredPort map[string]string // secondary tty interface of an already-bound multi-interface modem
+	portInfo    map[string]discovery.PortInfo // cached sysfs metadata for attached/ignored ports
+	ignoredPort map[string]string             // secondary tty interface of an already-bound multi-interface modem
 	backoffs    map[string]*backoffState
+}
+
+// ManagerStats aggregates live operational counts across all attached modems.
+type ManagerStats struct {
+	Attached    int
+	Ready       int
+	SMSSent     uint64
+	SMSReceived uint64
+	SMSFailed   uint64
 }
 
 // ManagerConfig holds dependencies and intervals for Manager.
@@ -53,6 +64,7 @@ type ManagerConfig struct {
 	SIMPIN            string
 	ScanInterval      time.Duration
 	PollInterval      time.Duration
+	IdlePollInterval  time.Duration
 	TelemetryInterval time.Duration
 	Verbose           bool
 }
@@ -81,11 +93,13 @@ func NewManager(cfg ManagerConfig) *Manager {
 		simPIN:            cfg.SIMPIN,
 		scanInterval:      cfg.ScanInterval,
 		pollInterval:      cfg.PollInterval,
+		idlePollInterval:  cfg.IdlePollInterval,
 		telemetryInterval: cfg.TelemetryInterval,
 		verbose:           cfg.Verbose,
 		byPort:            make(map[string]*Worker),
 		byKey:             make(map[string]*Worker),
 		portKey:           make(map[string]string),
+		portInfo:          make(map[string]discovery.PortInfo),
 		ignoredPort:       make(map[string]string),
 		backoffs:          make(map[string]*backoffState),
 	}
@@ -116,7 +130,7 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
-// StopAll gracefully shuts down every active modem worker.
+// StopAll gracefully shuts down every active modem worker in parallel.
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	workers := make([]*Worker, 0, len(m.byPort))
@@ -126,11 +140,37 @@ func (m *Manager) StopAll() {
 	clear(m.byPort)
 	clear(m.byKey)
 	clear(m.portKey)
+	clear(m.portInfo)
 	m.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, w := range workers {
-		w.Stop()
+		wg.Go(w.Stop)
 	}
+	wg.Wait()
+}
+
+// Stats returns aggregated modem and SMS operational metrics.
+func (m *Manager) Stats() ManagerStats {
+	m.mu.RLock()
+	workers := make([]*Worker, 0, len(m.byKey))
+	for _, w := range m.byKey {
+		workers = append(workers, w)
+	}
+	m.mu.RUnlock()
+
+	var st ManagerStats
+	st.Attached = len(workers)
+	for _, w := range workers {
+		if w.Snapshot().Ready {
+			st.Ready++
+		}
+		ws := w.Stats()
+		st.SMSSent += ws.SMSSent
+		st.SMSReceived += ws.SMSReceived
+		st.SMSFailed += ws.SMSFailed
+	}
+	return st
 }
 
 // WakeAll wakes all active workers (e.g. immediately after reconnecting to the cloud server).
@@ -158,13 +198,17 @@ func (m *Manager) Snapshots() []transport.ModemSnapshot {
 
 // ScanOnce reconciles currently present OS serial ports against active workers.
 func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
-	ports := m.scanner.Scan()
+	m.mu.RLock()
+	known := maps.Clone(m.portInfo)
+	m.mu.RUnlock()
+
+	ports := m.scanner.ScanWithCache(known)
 	present := make(map[string]discovery.PortInfo, len(ports))
 	for _, p := range ports {
 		present[p.Path] = p
 	}
 
-	// 1. Detach workers whose serial port disappeared + clear backoff/ignored entries for removed ports.
+	// 1. Detach workers whose serial port disappeared + clear backoff/ignored/cache entries for removed ports.
 	var removedPorts []string
 	m.mu.Lock()
 	for portPath := range m.byPort {
@@ -177,6 +221,10 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		return !ok
 	})
 	maps.DeleteFunc(m.ignoredPort, func(portPath, _ string) bool {
+		_, ok := present[portPath]
+		return !ok
+	})
+	maps.DeleteFunc(m.portInfo, func(portPath string, _ discovery.PortInfo) bool {
 		_, ok := present[portPath]
 		return !ok
 	})
@@ -214,6 +262,7 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 			PreferredBaud:     m.preferredBaud,
 			SIMPIN:            m.simPIN,
 			PollInterval:      m.pollInterval,
+			IdlePollInterval:  m.idlePollInterval,
 			TelemetryInterval: m.telemetryInterval,
 			Verbose:           m.verbose,
 			OnFatal: func(pp, reason string) {
@@ -233,6 +282,7 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		// Deduplicate multi-interface LTE modems exposing the same IMSI/IMEI on multiple ttyUSB ports.
 		if existing, dup := m.byKey[snap.ModemKey]; dup && existing != nil {
 			m.ignoredPort[p.Path] = snap.ModemKey
+			m.portInfo[p.Path] = p
 			m.mu.Unlock()
 			_ = w.at.Close()
 			m.logger.Info("ignoring auxiliary modem port",
@@ -246,6 +296,7 @@ func (m *Manager) ScanOnce(ctx context.Context) []transport.ModemSnapshot {
 		m.byPort[p.Path] = w
 		m.byKey[snap.ModemKey] = w
 		m.portKey[p.Path] = snap.ModemKey
+		m.portInfo[p.Path] = p
 		m.mu.Unlock()
 
 		// Decouple worker lifetime from transient command contexts; Manager.StopAll / detachPort owns w.Stop().

@@ -1,22 +1,45 @@
 [Unit]
-Description=RaspSMS Go Modem Agent (Decoupled Serial/AT GSM Worker)
+Description=RaspSMS Go Modem Agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
 User=smsagent
 Group=dialout
 SupplementaryGroups=dialout
 StateDirectory=rasp-sms-agent
 StateDirectoryMode=0700
+Environment="GOMEMLIMIT=96MiB" "GOGC=200" "AGENT_LOG_FORMAT=json"
 EnvironmentFile=-/etc/sms-agent/env
 ExecStart=/usr/local/bin/rasp-sms-agent --state-dir /var/lib/rasp-sms-agent
 Restart=always
 RestartSec=3
+TimeoutStopSec=15s
+
+# Resource limits (Raspberry Pi / edge friendly)
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=64
+LimitNOFILE=1024
+
+# Process & filesystem hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
 ReadWritePaths=/var/lib/rasp-sms-agent
 
 [Install]

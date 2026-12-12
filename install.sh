@@ -116,9 +116,13 @@ if [[ -n "${AGENT_BINARY}" && -f "${AGENT_BINARY}" ]]; then
   install -m 0755 "${AGENT_BINARY}" "${AGENT_BIN_DEST}"
 else
   ensure_go
-  log_info "Building static rasp-sms-agent binary from ${REPO_ROOT}..."
+  log_info "Building production static rasp-sms-agent binary from ${REPO_ROOT}..."
   pushd "${REPO_ROOT}" >/dev/null
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${AGENT_BIN_DEST}" ./cmd/rasp-sms-agent
+  BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  BUILD_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  CGO_ENABLED=0 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto \
+    -ldflags="-s -w -X github.com/antonatosn/rasp-sms-agent/internal/config.Commit=${BUILD_COMMIT} -X github.com/antonatosn/rasp-sms-agent/internal/config.BuildDate=${BUILD_DATE}" \
+    -o "${AGENT_BIN_DEST}" ./cmd/rasp-sms-agent
   popd >/dev/null
   chmod 0755 "${AGENT_BIN_DEST}"
 fi

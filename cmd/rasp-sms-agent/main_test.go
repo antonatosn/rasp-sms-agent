@@ -113,6 +113,8 @@ func TestRunRegistrationRetryAndGracefulShutdown(t *testing.T) {
 				"--device-globs", filepath.Join(t.TempDir(), "ttyNONE*"),
 				"--scan-interval", "200ms",
 				"--telemetry-interval", "1s",
+				"--log-format", "json",
+				"--metrics-addr", "127.0.0.1:0",
 			})
 		}()
 

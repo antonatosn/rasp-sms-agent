@@ -64,13 +64,18 @@ jobs:
       - name: Verify PDU Benchmarks
         run: go test -run='^$' -bench=. -benchtime=50ms ./internal/pdu
 
-      - name: Verify Zero-CGo Static Cross-Builds (amd64, arm64, armv7, armv6)
+      - name: Verify Zero-CGo Production Cross-Builds (Linux + Windows)
         run: |
+          set -euo pipefail
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/rasp-sms-agent-linux-amd64 ./cmd/rasp-sms-agent
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/rasp-sms-agent-linux-arm64 ./cmd/rasp-sms-agent
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o dist/rasp-sms-agent-linux-armv7 ./cmd/rasp-sms-agent
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -trimpath -ldflags="-s -w" -o dist/rasp-sms-agent-linux-armv6 ./cmd/rasp-sms-agent
+          commit="$(git rev-parse --short HEAD)"
+          built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w -X github.com/antonatosn/rasp-sms-agent/internal/config.Commit=${commit} -X github.com/antonatosn/rasp-sms-agent/internal/config.BuildDate=${built}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-linux-amd64 ./cmd/rasp-sms-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-linux-arm64 ./cmd/rasp-sms-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-linux-armv7 ./cmd/rasp-sms-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-linux-armv6 ./cmd/rasp-sms-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-windows-amd64.exe ./cmd/rasp-sms-agent
           ./dist/rasp-sms-agent-linux-amd64 --version
           ls -lh dist/
 

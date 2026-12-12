@@ -72,10 +72,19 @@ type WorkerOptions struct {
 	PreferredBaud     int
 	SIMPIN            string
 	PollInterval      time.Duration
+	IdlePollInterval  time.Duration
 	TelemetryInterval time.Duration
 	MultipartTimeout  time.Duration
+	StopDrainTimeout  time.Duration
 	Verbose           bool
 	OnFatal           func(portPath string, reason string)
+}
+
+// WorkerStats holds atomic counters exported by a single modem Worker.
+type WorkerStats struct {
+	SMSSent     uint64
+	SMSReceived uint64
+	SMSFailed   uint64
 }
 
 // Worker owns one serial GSM modem from probe through steady-state SMS/telemetry/command handling.
@@ -91,10 +100,15 @@ type Worker struct {
 	hangupPending atomic.Bool
 	fatalOnce     sync.Once
 
-	lifeMu  sync.Mutex
-	cancel  context.CancelFunc
-	started bool
-	wg      sync.WaitGroup
+	lifeMu     sync.Mutex
+	cancel     context.CancelFunc
+	started    bool
+	wg         sync.WaitGroup
+	inFlightWG sync.WaitGroup
+
+	smsSent     atomic.Uint64
+	smsReceived atomic.Uint64
+	smsFailed   atomic.Uint64
 
 	mpFirstSeen map[mpKey]time.Time
 	cdsMu       sync.Mutex
@@ -107,11 +121,24 @@ func ProbeAndStart(ctx context.Context, opts WorkerOptions) (*Worker, error) {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 2 * time.Second
 	}
+	if opts.IdlePollInterval <= 0 {
+		if opts.PollInterval >= time.Second {
+			opts.IdlePollInterval = max(opts.PollInterval*5, 15*time.Second)
+		} else {
+			opts.IdlePollInterval = opts.PollInterval
+		}
+	}
+	if opts.IdlePollInterval < opts.PollInterval {
+		opts.IdlePollInterval = opts.PollInterval
+	}
 	if opts.TelemetryInterval <= 0 {
 		opts.TelemetryInterval = 15 * time.Second
 	}
 	if opts.MultipartTimeout <= 0 {
 		opts.MultipartTimeout = 15 * time.Second
+	}
+	if opts.StopDrainTimeout <= 0 {
+		opts.StopDrainTimeout = 5 * time.Second
 	}
 
 	w := &Worker{
@@ -414,8 +441,18 @@ func (w *Worker) Start(parentCtx context.Context) {
 	})
 }
 
-// Stop stops the worker goroutine and closes the serial port.
-// Stop is idempotent and safe to call even if Start was never invoked.
+// Stats returns cumulative SMS counters for this modem worker.
+func (w *Worker) Stats() WorkerStats {
+	return WorkerStats{
+		SMSSent:     w.smsSent.Load(),
+		SMSReceived: w.smsReceived.Load(),
+		SMSFailed:   w.smsFailed.Load(),
+	}
+}
+
+// Stop stops the worker goroutine, waits briefly for any in-flight SMS send to
+// complete, and closes the serial port. Stop is idempotent and safe to call
+// even if Start was never invoked.
 func (w *Worker) Stop() {
 	w.lifeMu.Lock()
 	cancel := w.cancel
@@ -425,29 +462,75 @@ func (w *Worker) Stop() {
 	if cancel != nil {
 		cancel()
 	}
+
+	// Wait up to StopDrainTimeout for active AT+CMGS sends before tearing down the port.
+	drainDone := make(chan struct{})
+	go func() {
+		w.inFlightWG.Wait()
+		close(drainDone)
+	}()
+	drainTimer := time.NewTimer(w.opts.StopDrainTimeout)
+	select {
+	case <-drainDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+	}
+
 	if w.at != nil {
 		_ = w.at.Close()
 	}
 	w.wg.Wait()
 }
 
+func (w *Worker) hasPendingWork() bool {
+	if len(w.mpFirstSeen) > 0 || w.hangupPending.Load() {
+		return true
+	}
+	w.cdsMu.Lock()
+	hasCDS := len(w.pendingCDS) > 0
+	w.cdsMu.Unlock()
+	if hasCDS {
+		return true
+	}
+	w.mu.RLock()
+	used := w.snap.SIMUsed
+	w.mu.RUnlock()
+	return used > 0
+}
+
+func (w *Worker) nextPollDelay() time.Duration {
+	if w.hasPendingWork() {
+		return w.opts.PollInterval
+	}
+	return w.opts.IdlePollInterval
+}
+
 func (w *Worker) runLoop(ctx context.Context) {
-	pollTicker := time.NewTicker(w.opts.PollInterval)
 	telTicker := time.NewTicker(w.opts.TelemetryInterval)
-	defer pollTicker.Stop()
 	defer telTicker.Stop()
 
-	// Initial poll immediately on startup to drain any SMS that arrived while offline
+	// Initial poll immediately on startup to drain any SMS that arrived while offline.
 	w.stepPoll(ctx)
+
+	pollTimer := time.NewTimer(w.nextPollDelay())
+	defer pollTimer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.wakeCh:
+			if !pollTimer.Stop() {
+				select {
+				case <-pollTimer.C:
+				default:
+				}
+			}
 			w.stepPoll(ctx)
-		case <-pollTicker.C:
+			pollTimer.Reset(w.nextPollDelay())
+		case <-pollTimer.C:
 			w.stepPoll(ctx)
+			pollTimer.Reset(w.nextPollDelay())
 		case <-telTicker.C:
 			_ = w.RefreshTelemetry(ctx)
 		}
@@ -804,6 +887,9 @@ func (w *Worker) PollSMS(ctx context.Context) (int, error) {
 		}
 	}
 
+	if deliveredCount > 0 {
+		w.smsReceived.Add(uint64(deliveredCount))
+	}
 	return deliveredCount, nil
 }
 
@@ -832,6 +918,9 @@ func (w *Worker) SendSMS(
 	forceUnicode bool,
 	requestDeliveryReport bool,
 ) (tpmrs []int, udhRef int, partsCount int, err error) {
+	w.inFlightWG.Add(1)
+	defer w.inFlightWG.Done()
+
 	ref := byte(w.refSeq.Add(1) & 0xFF)
 	if ref == 0 {
 		ref = byte(w.refSeq.Add(1) & 0xFF)
@@ -839,6 +928,7 @@ func (w *Worker) SendSMS(
 
 	parts, err := pdu.EncodeSubmitPDUs(destination, text, forceUnicode, requestDeliveryReport, ref)
 	if err != nil {
+		w.smsFailed.Add(1)
 		return nil, 0, 0, err
 	}
 
@@ -858,12 +948,14 @@ func (w *Worker) SendSMS(
 		w.emitLog(fmt.Sprintf(">> AT+CMGS=%d (part %d/%d -> %s, %s)", p.TPDULen, p.SeqPos, p.Total, destination, p.Coding))
 		tpmr, sendErr := w.at.SendPDU(ctx, p.TPDULen, p.PDUHex, 30*time.Second)
 		if sendErr != nil {
+			w.smsFailed.Add(1)
 			w.emitLog(fmt.Sprintf("<< AT+CMGS ERROR: %v", sendErr))
 			return tpmrs, int(ref), len(parts), sendErr
 		}
 		w.emitLog(fmt.Sprintf("<< +CMGS: %d OK", tpmr))
 		tpmrs = append(tpmrs, tpmr)
 	}
+	w.smsSent.Add(1)
 	return tpmrs, int(ref), len(parts), nil
 }
 

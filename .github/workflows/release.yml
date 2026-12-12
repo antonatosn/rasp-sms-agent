@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to publish (e.g. v1.1.0)"
+        description: "Existing git tag to publish (e.g. v1.2.0)"
         required: true
         type: string
 
@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build, Attest & Publish Release
+    name: Build, Package (.deb/.tar.gz/.zip), Attest & Publish Release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,6 +57,7 @@ jobs:
 
       - name: Run release preflight checks
         run: |
+          set -euo pipefail
           unformatted="$(gofmt -s -l .)"
           if [ -n "$unformatted" ]; then
             echo "Unformatted files: $unformatted" >&2
@@ -64,9 +65,11 @@ jobs:
           fi
           go fix -diff ./...
           go vet ./...
-          go test -race ./...
+          go test -race -coverprofile=coverage.out -covermode=atomic ./...
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')"
+          awk -v cov="$total" 'BEGIN { if (cov + 0 < 80.0) { printf "Coverage %.1f%% below 80.0%%\n", cov > "/dev/stderr"; exit 1 } }'
 
-      - name: Build static Linux binaries & release archives
+      - name: Build production static binaries, archives, and Debian packages
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -74,23 +77,28 @@ jobs:
           set -euo pipefail
           mkdir -p dist stage
 
-          ldflags="-s -w -X github.com/antonatosn/rasp-sms-agent/internal/config.Version=${VERSION}"
+          commit="$(git rev-parse --short HEAD)"
+          built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w -X github.com/antonatosn/rasp-sms-agent/internal/config.Version=${VERSION} -X github.com/antonatosn/rasp-sms-agent/internal/config.Commit=${commit} -X github.com/antonatosn/rasp-sms-agent/internal/config.BuildDate=${built}"
 
-          build_target() {
+          build_linux_target() {
             local goarch="$1"
             local goarm="$2"
             local suffix="$3"
+            local deb_arch="$4"
             local bin_name="rasp-sms-agent-linux-${suffix}"
             local archive_name="rasp-sms-agent_${TAG}_linux_${suffix}.tar.gz"
+            local deb_name="rasp-sms-agent_${VERSION}_${deb_arch}.deb"
 
             if [ -n "$goarm" ]; then
               CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
-                go build -trimpath -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
+                go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
             else
               CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
-                go build -trimpath -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
+                go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o "dist/${bin_name}" ./cmd/rasp-sms-agent
             fi
 
+            # 1. Tarball bundle
             local bundle_dir="stage/rasp-sms-agent_${TAG}_linux_${suffix}"
             rm -rf "$bundle_dir"
             mkdir -p "${bundle_dir}/deploy"
@@ -99,17 +107,86 @@ jobs:
             cp install.sh LICENSE README.md "${bundle_dir}/"
             cp deploy/sms-agent.service "${bundle_dir}/deploy/"
             tar -C stage -czf "dist/${archive_name}" "rasp-sms-agent_${TAG}_linux_${suffix}"
+
+            # 2. Native Debian / Raspberry Pi OS .deb package
+            local pkg_root="stage/deb_${deb_arch}"
+            rm -rf "$pkg_root"
+            mkdir -p "${pkg_root}/DEBIAN" "${pkg_root}/usr/local/bin" "${pkg_root}/etc/systemd/system" "${pkg_root}/etc/sms-agent"
+            install -m 0755 "dist/${bin_name}" "${pkg_root}/usr/local/bin/rasp-sms-agent"
+            install -m 0644 deploy/sms-agent.service "${pkg_root}/etc/systemd/system/sms-agent.service"
+            cat > "${pkg_root}/etc/sms-agent/env.example" << 'EOF'
+          # Copy to /etc/sms-agent/env and configure before starting sms-agent.service
+          AGENT_SERVER=https://sms.example.com
+          AGENT_ENROLL_TOKEN=agt_enroll_replace_me
+          AGENT_LOG_FORMAT=json
+          EOF
+            chmod 0644 "${pkg_root}/etc/sms-agent/env.example"
+
+            cat > "${pkg_root}/DEBIAN/control" << EOF
+          Package: rasp-sms-agent
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${deb_arch}
+          Maintainer: RaspSMS Contributors <https://github.com/antonatosn/rasp-sms-agent>
+          Depends: ca-certificates
+          Description: RaspSMS Go Modem Agent
+           Lightweight single-binary Go daemon bridging local USB GSM/LTE serial
+           modems to a central RaspSMS server over outbound WebSocket/HTTP.
+          EOF
+
+            cat > "${pkg_root}/DEBIAN/postinst" << 'EOF'
+          #!/bin/sh
+          set -e
+          if ! id -u smsagent >/dev/null 2>&1; then
+            useradd --system --gid dialout --home-dir /var/lib/rasp-sms-agent --shell /usr/sbin/nologin smsagent || true
+          else
+            usermod -aG dialout smsagent || true
+          fi
+          mkdir -p /var/lib/rasp-sms-agent /etc/sms-agent
+          chown smsagent:dialout /var/lib/rasp-sms-agent
+          chmod 700 /var/lib/rasp-sms-agent
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl enable sms-agent.service || true
+            if [ -f /etc/sms-agent/env ]; then
+              systemctl restart sms-agent.service || true
+            fi
+          fi
+          EOF
+            chmod 0755 "${pkg_root}/DEBIAN/postinst"
+
+            cat > "${pkg_root}/DEBIAN/prerm" << 'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl stop sms-agent.service || true
+            systemctl disable sms-agent.service || true
+          fi
+          EOF
+            chmod 0755 "${pkg_root}/DEBIAN/prerm"
+
+            dpkg-deb --build --root-owner-group "$pkg_root" "dist/${deb_name}"
           }
 
-          build_target amd64 "" amd64
-          build_target arm64 "" arm64
-          build_target arm "7" armv7
-          build_target arm "6" armv6
+          build_linux_target amd64 "" amd64 amd64
+          build_linux_target arm64 "" arm64 arm64
+          build_linux_target arm "7" armv7 armhf
+          build_linux_target arm "6" armv6 armel
 
-          # Smoke-test the native amd64 binary version output.
+          # 3. Windows amd64 static binary & zip archive
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -tags=netgo,osusergo -buildvcs=false -pgo=auto -ldflags="$ldflags" -o dist/rasp-sms-agent-windows-amd64.exe ./cmd/rasp-sms-agent
+          win_dir="stage/rasp-sms-agent_${TAG}_windows_amd64"
+          mkdir -p "$win_dir"
+          cp dist/rasp-sms-agent-windows-amd64.exe "${win_dir}/rasp-sms-agent.exe"
+          cp LICENSE README.md "${win_dir}/"
+          (cd stage && zip -rq "../dist/rasp-sms-agent_${TAG}_windows_amd64.zip" "rasp-sms-agent_${TAG}_windows_amd64")
+
+          # Smoke-test native amd64 version banner.
           got_ver="$(./dist/rasp-sms-agent-linux-amd64 --version)"
           echo "Built binary reports: ${got_ver}"
-          [[ "$got_ver" == "rasp-sms-agent ${VERSION}" ]]
+          [[ "$got_ver" == "rasp-sms-agent ${VERSION} "* ]]
 
       - name: Generate SPDX Software Bill of Materials (SBOM)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -134,7 +211,10 @@ jobs:
         with:
           subject-path: |
             dist/rasp-sms-agent-linux-*
+            dist/rasp-sms-agent-windows-*
             dist/rasp-sms-agent_*.tar.gz
+            dist/rasp-sms-agent_*.deb
+            dist/rasp-sms-agent_*.zip
 
       - name: Publish GitHub Release
         env:

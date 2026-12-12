@@ -95,6 +95,7 @@ func (c *ATClient) readLoop() {
 	defer close(c.doneCh)
 	buf := make([]byte, 512)
 	var lineAcc strings.Builder
+	lineAcc.Grow(256)
 	expectCDSHex := false
 
 	for {
@@ -154,13 +155,12 @@ func (c *ATClient) dispatchLine(line string, expectCDSHex bool) bool {
 		return false
 	}
 
-	up := strings.ToUpper(line)
 	switch {
-	case strings.HasPrefix(up, "+CDS:"):
+	case hasPrefixFold(line, "+CDS:"):
 		// SIM800 emits `+CDS: <len>` followed by the hex PDU on the next line.
 		return true
 
-	case strings.HasPrefix(up, "+CMTI:"):
+	case hasPrefixFold(line, "+CMTI:"):
 		if m := cmtiRe.FindStringSubmatch(line); len(m) == 2 {
 			if slot, err := strconv.Atoi(m[1]); err == nil && c.urc.OnCMTI != nil {
 				c.urc.OnCMTI(slot)
@@ -168,19 +168,19 @@ func (c *ATClient) dispatchLine(line string, expectCDSHex bool) bool {
 		}
 		return false
 
-	case strings.HasPrefix(up, "+CLIP:"):
+	case hasPrefixFold(line, "+CLIP:"):
 		if m := clipRe.FindStringSubmatch(line); len(m) == 2 && c.urc.OnCLIP != nil {
 			c.urc.OnCLIP(m[1])
 		}
 		return false
 
-	case up == "RING":
+	case strings.EqualFold(line, "RING"):
 		if c.urc.OnRing != nil {
 			c.urc.OnRing()
 		}
 		return false
 
-	case strings.HasPrefix(up, "+CUSD:"):
+	case hasPrefixFold(line, "+CUSD:"):
 		c.stateMu.Lock()
 		ch := c.cusdCh
 		c.stateMu.Unlock()
@@ -207,13 +207,21 @@ func (c *ATClient) dispatchLine(line string, expectCDSHex bool) bool {
 	return false
 }
 
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
 func isTerminalATLine(line string) (terminal, isErr bool) {
-	up := strings.ToUpper(strings.TrimSpace(line))
-	if up == "OK" {
+	trimmed := strings.TrimSpace(line)
+	if strings.EqualFold(trimmed, "OK") {
 		return true, false
 	}
-	if up == "ERROR" || strings.HasPrefix(up, "+CME ERROR") || strings.HasPrefix(up, "+CMS ERROR") ||
-		up == "NO CARRIER" || up == "BUSY" || up == "NO DIALTONE" {
+	if strings.EqualFold(trimmed, "ERROR") ||
+		hasPrefixFold(trimmed, "+CME ERROR") ||
+		hasPrefixFold(trimmed, "+CMS ERROR") ||
+		strings.EqualFold(trimmed, "NO CARRIER") ||
+		strings.EqualFold(trimmed, "BUSY") ||
+		strings.EqualFold(trimmed, "NO DIALTONE") {
 		return true, true
 	}
 	return false, false

@@ -42,6 +42,12 @@ func TestParseFlagsAndDeriveEndpoints(t *testing.T) {
 		if err != nil || !verCfg.ShowVersion {
 			t.Fatalf("expected --version to set ShowVersion, got %+v err=%v", verCfg, err)
 		}
+		if info := BuildInfoString(); !strings.HasPrefix(info, "rasp-sms-agent ") {
+			t.Fatalf("unexpected BuildInfoString: %q", info)
+		}
+		if DefaultStateDir() == "" || DefaultDeviceGlobsCSV() == "" {
+			t.Fatal("expected non-empty OS defaults")
+		}
 	})
 
 	t.Run("env_defaults_and_fallbacks", func(t *testing.T) {
@@ -52,6 +58,10 @@ func TestParseFlagsAndDeriveEndpoints(t *testing.T) {
 		t.Setenv("AGENT_POLL_INTERVAL", "bad-duration")
 		t.Setenv("AGENT_VERBOSE", "yes")
 		t.Setenv("AGENT_TLS_INSECURE", "1")
+		t.Setenv("AGENT_LOG_FORMAT", "JSON")
+		t.Setenv("AGENT_METRICS_ADDR", "127.0.0.1:9108")
+		t.Setenv("AGENT_PPROF", "true")
+		t.Setenv("AGENT_IDLE_POLL_INTERVAL", "20s")
 		t.Setenv("AGENT_DEVICE_GLOBS", " , ")
 
 		cfg, err := ParseFlags(nil)
@@ -61,11 +71,11 @@ func TestParseFlagsAndDeriveEndpoints(t *testing.T) {
 		if cfg.ServerURL != "https://env.example.com" || cfg.SIMPIN != "4321" {
 			t.Fatalf("unexpected server/pin: %+v", cfg)
 		}
-		if cfg.BaudRate != 115200 || cfg.ScanInterval != 5*time.Second || cfg.PollInterval != 2*time.Second {
-			t.Fatalf("unexpected fallback values: baud=%d scan=%v poll=%v", cfg.BaudRate, cfg.ScanInterval, cfg.PollInterval)
+		if cfg.BaudRate != 115200 || cfg.ScanInterval != 5*time.Second || cfg.PollInterval != 2*time.Second || cfg.IdlePollInterval != 20*time.Second {
+			t.Fatalf("unexpected fallback values: baud=%d scan=%v poll=%v idle=%v", cfg.BaudRate, cfg.ScanInterval, cfg.PollInterval, cfg.IdlePollInterval)
 		}
-		if !cfg.Verbose || !cfg.TLSInsecure || len(cfg.DeviceGlobs) != 2 {
-			t.Fatalf("unexpected bool/glob defaults: %+v", cfg)
+		if !cfg.Verbose || !cfg.TLSInsecure || len(cfg.DeviceGlobs) == 0 || cfg.LogFormat != "json" || cfg.MetricsAddr != "127.0.0.1:9108" || !cfg.EnablePprof {
+			t.Fatalf("unexpected bool/glob/admin defaults: %+v", cfg)
 		}
 	})
 

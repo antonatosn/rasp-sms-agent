@@ -61,6 +61,6 @@ func (RealOpener) Open(path string, baud int) (Port, error) {
 		}
 		return nil, err
 	}
-	_ = p.SetReadTimeout(200 * time.Millisecond)
+	_ = p.SetReadTimeout(500 * time.Millisecond)
 	return &lockedPort{port: p, lock: lock}, nil
 }

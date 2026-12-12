@@ -62,7 +62,7 @@ func TestScannerGlobsAndSysfs(t *testing.T) {
 
 func TestNewScannerDefaultsAndNoSysfs(t *testing.T) {
 	sc := NewScanner(nil)
-	if len(sc.Globs) != 2 || sc.SysTTYDir != "/sys/class/tty" {
+	if len(sc.Globs) == 0 || sc.SysTTYDir != "/sys/class/tty" {
 		t.Fatalf("unexpected default scanner: %+v", sc)
 	}
 
@@ -74,5 +74,25 @@ func TestNewScannerDefaultsAndNoSysfs(t *testing.T) {
 	ports := sc2.Scan()
 	if len(ports) != 1 || ports[0].TTYName != "ttyACM0" || ports[0].USBPath != "" {
 		t.Fatalf("unexpected scan without sysfs: %+v", ports)
+	}
+
+	// Verify ScanWithCache reuses known PortInfo metadata without re-reading sysfs.
+	cached := map[string]PortInfo{
+		tty: {Path: tty, TTYName: "ttyACM0", USBVID: "cached-vid", USBPID: "cached-pid"},
+	}
+	portsCached := sc2.ScanWithCache(cached)
+	if len(portsCached) != 1 || portsCached[0].USBVID != "cached-vid" {
+		t.Fatalf("expected cached PortInfo reuse, got %+v", portsCached)
+	}
+
+	// Verify Windows-style COM* virtual port enumeration path.
+	scCOM := NewScanner([]string{"COM*"})
+	scCOM.SysTTYDir = ""
+	scCOM.EnumeratePorts = func() ([]string, error) {
+		return []string{"COM10", "COM3", "COM3", "LPT1"}, nil
+	}
+	comPorts := scCOM.Scan()
+	if len(comPorts) != 2 || comPorts[0].Path != "COM10" || comPorts[1].Path != "COM3" {
+		t.Fatalf("unexpected COM* enumeration result: %+v", comPorts)
 	}
 }

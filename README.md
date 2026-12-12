@@ -6,6 +6,8 @@
 [![Linux arm64](https://img.shields.io/badge/build-linux%2Farm64-blue?logo=raspberrypi&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
 [![Linux armv7](https://img.shields.io/badge/build-linux%2Farmv7-blue?logo=raspberrypi&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
 [![Linux armv6](https://img.shields.io/badge/build-linux%2Farmv6-blue?logo=raspberrypi&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
+[![Windows amd64](https://img.shields.io/badge/build-windows%2Famd64-blue?logo=windows&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
+[![Debian Packages](https://img.shields.io/badge/packages-.deb-A81D33?logo=debian&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/releases/latest)
 [![Static Build](https://img.shields.io/badge/CGO__ENABLED-0%20(static)-00ADD8?logo=go&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/actions/workflows/ci.yml)
 [![SLSA Attested](https://img.shields.io/badge/SLSA-attested%20builds-brightgreen?logo=github&logoColor=white)](https://github.com/antonatosn/rasp-sms-agent/attestations)
 
@@ -92,8 +94,10 @@ sequenceDiagram
 
 ## Supported Hardware & Platforms
 
-- **Modems**: Standard AT-command GSM / 3G / 4G USB serial modems exposing `/dev/ttyUSB*` or `/dev/ttyACM*` (for example SIM800C/SIM800L USB dongles, Quectel EC25/EG25, Huawei serial-mode sticks, and Wavecom modems).
-- **Edge Hosts**: Linux on `arm64` (Raspberry Pi 3/4/5 64-bit OS), `armv7` (Raspberry Pi 32-bit OS), `armv6` (Raspberry Pi Zero / Pi 1), or `amd64` (x86_64 servers and mini PCs).
+- **Modems**: Standard AT-command GSM / 3G / 4G USB serial modems exposing `/dev/ttyUSB*` or `/dev/ttyACM*` on Linux, or `COM*` ports on Windows (for example SIM800C/SIM800L USB dongles, Quectel EC25/EG25, Huawei serial-mode sticks, and Wavecom modems).
+- **Edge Hosts**:
+  - **Linux (Primary Production Target)**: `arm64` (Raspberry Pi 3/4/5 64-bit OS), `armv7` (Raspberry Pi 32-bit OS), `armv6` (Raspberry Pi Zero / Pi 1), and `amd64` (x86_64 servers/mini PCs) — available as `.deb` packages, `.tar.gz` bundles, and standalone static binaries with `systemd` `sd_notify` watchdog integration.
+  - **Windows (`windows/amd64`)**: Zero-CGo static `.exe` with automatic `COM*` serial port discovery and `C:\ProgramData\rasp-sms-agent` default credential storage. Runs directly from PowerShell/Terminal or under a Windows service wrapper (e.g. NSSM / WinSW).
 
 ---
 
@@ -104,7 +108,23 @@ sequenceDiagram
 - A running **[RaspSMS Backend](https://github.com/antonatosn/rasp-sms-backend)** reachable over HTTP(S) from the host running this agent.
 - An **enrollment token** (`agt_enroll_...`) created in the RaspSMS web console under **System → Go Agents → Enroll agent** (or via the backend enrollment API).
 
-### Option 1: Install from a Prebuilt Release (Fastest)
+### Option 1: Install from a Prebuilt Release (`.deb` or `.tar.gz`)
+
+**Debian / Ubuntu / Raspberry Pi OS (`.deb`):**
+
+```bash
+VERSION="1.1.0"
+DEB_ARCH="arm64" # amd64, arm64, armhf (Pi 32-bit), or armel (Pi Zero/1)
+
+curl -fsSLO "https://github.com/antonatosn/rasp-sms-agent/releases/download/v${VERSION}/rasp-sms-agent_${VERSION}_${DEB_ARCH}.deb"
+sudo apt-get install -y "./rasp-sms-agent_${VERSION}_${DEB_ARCH}.deb"
+
+sudo cp /etc/sms-agent/env.example /etc/sms-agent/env
+sudo nano /etc/sms-agent/env   # set AGENT_SERVER and AGENT_ENROLL_TOKEN
+sudo systemctl restart sms-agent.service
+```
+
+**Generic Linux (`.tar.gz` + checksum & SLSA attestation verification):**
 
 Download the archive for your architecture from **[GitHub Releases](https://github.com/antonatosn/rasp-sms-agent/releases/latest)** (`linux_arm64`, `linux_armv7`, `linux_armv6`, or `linux_amd64`), verify its checksum and SLSA build provenance, and run the bundled installer:
 
@@ -199,12 +219,16 @@ Every setting can be passed as a CLI flag or set via an environment variable (su
 | `--baud` | `AGENT_BAUD` | `115200` | Preferred serial baud rate (falls back through `115200, 9600, 57600, 38400, 19200`) |
 | `--sim-pin` | `AGENT_SIM_PIN` | — | Optional SIM PIN code to unlock PIN-protected SIM cards |
 | `--scan-interval` | `AGENT_SCAN_INTERVAL` | `3s` | Interval between USB serial hotplug scans |
-| `--poll-interval` | `AGENT_POLL_INTERVAL` | `2s` | Interval between SIM SMS storage (`AT+CMGL`) polls |
+| `--poll-interval` | `AGENT_POLL_INTERVAL` | `2s` | Active SIM SMS polling interval when pending messages exist |
+| `--idle-poll-interval` | `AGENT_IDLE_POLL_INTERVAL` | `15s` | Idle SIM SMS safety-net polling interval (`+CMTI` still wakes immediately) |
 | `--telemetry-interval` | `AGENT_TELEMETRY_INTERVAL` | `15s` | Interval between signal/network/SIM telemetry refreshes |
 | `--heartbeat-interval` | `AGENT_HEARTBEAT_INTERVAL` | `10s` | Heartbeat interval when operating in HTTP fallback mode |
+| `--log-format` | `AGENT_LOG_FORMAT` | `text` (`json` in systemd) | Log format: `text` or structured `json` |
+| `--metrics-addr` | `AGENT_METRICS_ADDR` | *(disabled)* | Optional bind address for `/healthz`, `/readyz`, and Prometheus `/metrics` (e.g. `127.0.0.1:9108`) |
+| `--pprof` | `AGENT_PPROF` | `false` | Expose `/debug/pprof/` on `--metrics-addr` (for profiling & PGO) |
 | `--tls-insecure` | `AGENT_TLS_INSECURE` | `false` | Skip TLS certificate verification (development/self-signed certs only) |
 | `--verbose` | `AGENT_VERBOSE` | `false` | Enable debug logging and verbose AT serial command traces |
-| `--version` | — | `false` | Print the agent version and exit |
+| `--version` | — | `false` | Print version, commit, and build timestamp and exit |
 
 ### Re-Enrolling an Agent
 
@@ -223,12 +247,14 @@ sudo systemctl restart sms-agent.service
 ```text
 ├── cmd/rasp-sms-agent/   # Daemon entrypoint, signal handling, lifecycle wiring
 ├── internal/
+│   ├── admin/            # Optional /healthz, /readyz, Prometheus /metrics, and /debug/pprof server
 │   ├── config/           # Flag/env parsing, endpoint derivation, atomic credentials storage
-│   ├── discovery/        # Serial glob scanning & /sys/class/tty USB metadata lookup
-│   ├── serial/           # Serial port abstraction, Linux flock locking, in-memory mock modem
+│   ├── discovery/        # Serial glob/COM* scanning & cached /sys/class/tty USB metadata lookup
+│   ├── modem/            # Zero-alloc AT framing, URC parsing, adaptive-poll worker & hotplug manager
 │   ├── pdu/              # 3GPP TS 23.038/23.040 GSM-7, UCS-2, UDH, SMS-SUBMIT/DELIVER/CDS
-│   ├── modem/            # AT command framing, URC parsing, per-modem worker & hotplug manager
-│   └── transport/        # Enrollment, WebSocket session, HTTP fallback, ACK correlation
+│   ├── serial/           # Serial port abstraction, Linux flock locking, in-memory mock modem
+│   ├── systemd/          # Dependency-free Linux sd_notify readiness & watchdog client
+│   └── transport/        # Enrollment, WebSocket session, bounded async queue, HTTP fallback, ACKs
 ├── deploy/               # Hardened systemd service unit (sms-agent.service)
 ├── install.sh            # Standalone Linux / Raspberry Pi installer script
 └── SECURITY.md           # Vulnerability reporting & release provenance verification
