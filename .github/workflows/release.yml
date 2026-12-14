@@ -65,6 +65,7 @@ jobs:
           fi
           go fix -diff ./...
           go vet ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
           go test -race -coverprofile=coverage.out -covermode=atomic ./...
           total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')"
           awk -v cov="$total" 'BEGIN { if (cov + 0 < 80.0) { printf "Coverage %.1f%% below 80.0%%\n", cov > "/dev/stderr"; exit 1 } }'
@@ -197,12 +198,22 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - name: Finalize SBOM filename and SHA256SUMS
+      - name: Generate CycloneDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Finalize SBOM filenames and SHA256SUMS
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           mv dist/sbom.spdx.json "dist/rasp-sms-agent_${TAG}.spdx.json"
+          mv dist/sbom.cdx.json "dist/rasp-sms-agent_${TAG}.cdx.json"
           (cd dist && sha256sum rasp-sms-agent* > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
